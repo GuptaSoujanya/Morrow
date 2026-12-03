@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _SEARCH_CARD_SELECTORS = (
     "div.srp-jobtuple-wrapper",
+    "article.jobTuple[data-job-id]",
     "div.cust-job-tuple",
     "article.jobTuple",
 )
@@ -408,26 +409,13 @@ def _collect_pages(
     return jobs
 
 
-def _active_tab_id(driver) -> str:
-    selectors = ".tab-list-item.active, .tab-list-item[aria-selected='true']"
-    try:
-        active = driver.find_elements(By.CSS_SELECTOR, selectors)
-        if not active:
-            return "default (unidentified)"
-        tab_id = driver.execute_script(
-            "var n=arguments[0]; while(n && !n.id){n=n.parentElement;} return n && n.id;",
-            active[0],
-        )
-        return str(tab_id) if tab_id else "default (unidentified)"
-    except (WebDriverException, AttributeError) as exc:
-        logger.warning("Could not identify the active recommended tab: %s", exc)
-        return "default (unidentified)"
-
-
 RECOMMENDED_PATH = "/mnjuser/recommendedjobs"
 RECOMMENDED_URL = "https://www.naukri.com" + RECOMMENDED_PATH
 RECOMMENDED_HOMEPAGE = "https://www.naukri.com/mnjuser/homepage"
-RECOMMENDED_TABS = ("profile", "top_candidate", "apply", "preference", "similar_jobs")
+RECOMMENDED_TABS = (
+    "RecoCID_recommended", "RecoCID_peersFavorite", "profile", "top_candidate",
+    "apply", "preference", "similar_jobs",
+)
 
 
 def _current_url(driver) -> str:
@@ -475,7 +463,7 @@ def _reach_recommended(driver, attempts: int = 2) -> bool:
 
 
 def collect_from_recommended(
-    driver, tab_id: str = "top_candidate", max_pages: int = 3
+    driver, tab_id: str = "RecoCID_recommended", max_pages: int = 3
 ) -> List[JobPosting]:
     """Collect cards from a recommended-jobs tab, including lazy-loaded cards.
 
@@ -485,47 +473,47 @@ def collect_from_recommended(
     if RECOMMENDED_PATH not in _current_url(driver) and not _reach_recommended(driver):
         return []
 
-    requested_selector = "div#%s .tab-list-item" % tab_id
-    try:
-        requested_tabs = driver.find_elements(By.CSS_SELECTOR, requested_selector)
-        if requested_tabs:
-            requested_tabs[0].click()
-            human_pause()
-        else:
-            logger.warning(
-                "Recommended tab %s was not found; continuing on active tab %s",
-                tab_id,
-                _active_tab_id(driver),
-            )
-    except (WebDriverException, AttributeError) as exc:
-        logger.warning(
-            "Could not activate recommended tab %s; continuing on active tab %s: %s",
-            tab_id,
-            _active_tab_id(driver),
-            exc,
-        )
-    logger.info("Recommended feed active tab: %s (requested: %s)", _active_tab_id(driver), tab_id)
-
+    requested_selector = f"#{tab_id}.tab-list-item, #{tab_id} .tab-list-item"
+    selected = ":is(.active, [aria-selected='true'])"
+    active_selector = f"#{tab_id}{selected}, #{tab_id} .tab-list-item{selected}"
     latest_cards: List[Any] = []
     try:
-        soup = BeautifulSoup(driver.page_source, "html5lib")
-        latest_cards, selector = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
-        logger.info("Recommended selector %s matched %d cards", selector, len(latest_cards))
-        previous_count = len(latest_cards)
+        requested_tabs = driver.find_elements(By.CSS_SELECTOR, requested_selector)
+        if not requested_tabs:
+            logger.info("Recommended tab %s not present; skipping", tab_id)
+            return []
+
+        before = BeautifulSoup(driver.page_source, "html.parser")
+        previous_ids = set()
+        if not before.select_one(active_selector):
+            old_cards, _ = _matching_cards(before, _RECOMMENDED_CARD_SELECTORS)
+            previous_ids = {card.get("data-job-id") for card in old_cards}
+            requested_tabs[0].click()
+
+        def ready_cards(browser):
+            soup = BeautifulSoup(browser.page_source, "html.parser")
+            if not soup.select_one(active_selector):
+                return []
+            cards, _ = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
+            if not cards:
+                previous_ids.clear()
+            return [
+                card for card in cards
+                if (job_id := card.get("data-job-id")) and job_id not in previous_ids
+            ]
+
+        latest_cards = WebDriverWait(driver, 20).until(ready_cards)
         for _ in range(max(0, max_pages)):
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight)")
             human_pause()
-            soup = BeautifulSoup(driver.page_source, "html5lib")
-            cards, selector = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
-            logger.info("Recommended selector %s matched %d cards", selector, len(cards))
-            if len(cards) <= previous_count:
+            cards = ready_cards(driver)
+            if len(cards) <= len(latest_cards):
                 break
             latest_cards = cards
-            previous_count = len(cards)
-    except TimeoutException as exc:
-        logger.warning("Timed out while loading recommended cards: %s", exc)
+    except TimeoutException:
+        logger.warning("Timed out waiting for active recommended tab %s with fresh cards", tab_id)
     except WebDriverException as exc:
-        logger.warning("WebDriver failed while loading recommended cards: %s", exc)
+        logger.warning("Could not collect recommended tab %s: %s", tab_id, exc)
     except AttributeError as exc:
         logger.warning("Could not parse recommended cards: %s", exc)
 
