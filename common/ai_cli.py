@@ -9,14 +9,18 @@ checks the text before writing any file, so a bad answer never lands on disk.
     PIPELINE_AI_TIMEOUT_S=1800    (seconds one answer may take; web research can be slow)
 """
 
+from contextlib import ExitStack
 import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from typing import List, Optional
+
+from . import codex_cli
 
 logger = logging.getLogger(__name__)
 
@@ -85,16 +89,42 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
         cancel_event = shutdown_event
     if cancel_event is not None and cancel_event.is_set():
         raise AIError('AI preparation was cancelled')
-    chosen = chosen_cli(cli)
+    # Codex is an explicit text-only choice for onboarding, not a research agent.
+    chosen = 'codex' if cli == 'codex' and not web else chosen_cli(cli)
     if not chosen:
         raise AIError("neither claude nor kiro-cli is on PATH (or PIPELINE_AI_CLI names a missing one)")
     logger.info("Asking %s (this can take a few minutes)...", chosen)
-    try:
-        # Its own process group, so a timeout kills the CLI and everything it started.
-        proc = subprocess.Popen(command_for(chosen, prompt, web), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
-    except OSError as exc:
-        raise AIError("%s could not be started: %s" % (chosen, exc))
+    with ExitStack() as resources:
+        if chosen == 'codex':
+            cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix='morrow-codex-'))
+            # An anonymous stdin file keeps resume text off argv and allows cancellable waits.
+            stream = resources.enter_context(tempfile.TemporaryFile(mode='w+', encoding='utf-8'))
+            stream.write(prompt)
+            stream.seek(0)
+            cmd, stdin, env = codex_cli.command(), stream, codex_cli.environment()
+        else:
+            cmd, stdin, env, cwd = command_for(chosen, prompt, web), subprocess.DEVNULL, None, None
+        try:
+            proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=True, cwd=cwd, env=env)
+        except OSError as exc:
+            raise AIError("%s could not be started: %s" % (chosen, exc)) from exc
+        stdout, stderr = _wait_for_answer(proc, chosen, timeout_s, cancel_event)
+    out = _ANSI.sub("", stdout or "").strip()
+    if proc.returncode != 0 or not out:
+        if chosen == 'codex':
+            # CLI diagnostics can echo the prompt. Never log or propagate them.
+            raise AIError('Codex returned no usable answer; check codex login status and usage.')
+        from .llm import note_out_of_quota
+
+        tail = (stderr or out or "no output")[-400:]
+        if note_out_of_quota(stderr or out or ""):
+            raise QuotaError("%s is out of quota: %s" % (chosen, tail))
+        raise AIError("%s exited %d: %s" % (chosen, proc.returncode, tail))
+    return out
+
+
+def _wait_for_answer(proc, chosen, timeout_s, cancel_event):
     try:
         if cancel_event is None:
             stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -115,15 +145,7 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         raise AIError("%s ran past %d seconds" % (chosen, timeout_s))
-    out = _ANSI.sub("", stdout or "").strip()
-    if proc.returncode != 0 or not out:
-        from .llm import note_out_of_quota
-
-        tail = (stderr or out or "no output")[-400:]
-        if note_out_of_quota(stderr or out or ""):
-            raise QuotaError("%s is out of quota: %s" % (chosen, tail))
-        raise AIError("%s exited %d: %s" % (chosen, proc.returncode, tail))
-    return out
+    return stdout, stderr
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
