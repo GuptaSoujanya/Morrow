@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import codex_cli
 from .stance import EMPLOYER_STANCE
 from .models import (
     Answer,
@@ -257,22 +258,13 @@ class CodexCLIClient(LLMClient):
     def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
         if self.quota_exhausted:
             return None
-        cmd = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
-               "--sandbox", "read-only", "-c", 'web_search="disabled"', "-c", "mcp_servers={}"]
-        for feature in ("shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent",
-                        "browser_use", "computer_use", "view_image"):
-            cmd.extend(["--disable", feature])
-        if self.settings.llm_model:
-            cmd.extend(["--model", self.settings.llm_model])
         request = f"{prompt}\n\nRequired JSON shape:\n{schema_hint}\nReply with one JSON object only."
-        env = {key: os.environ[key] for key in ("PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL",
-                                                 "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE")
-               if key in os.environ}
         # Keep resume text off argv, and the checkout (including .env) out of the working directory.
         try:
             with tempfile.TemporaryDirectory(prefix="morrow-codex-") as cwd:
-                result = subprocess.run(cmd + ["-"], input=request, text=True, capture_output=True,
-                                        cwd=cwd, env=env, timeout=self.settings.llm_timeout_s)
+                result = subprocess.run(codex_cli.command(self.settings.llm_model), input=request, text=True,
+                                        capture_output=True, cwd=cwd, env=codex_cli.environment(),
+                                        timeout=self.settings.llm_timeout_s)
         except (OSError, subprocess.TimeoutExpired) as error:
             logger.warning("Codex CLI did not complete (%s)", type(error).__name__)
             return None
