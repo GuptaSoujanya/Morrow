@@ -470,9 +470,12 @@ to Codex, including in a dry run. To preview matches without submitting applicat
 venv/bin/python -m naukri_bot --dry-run --llm-backend codex-cli
 ```
 
-To keep this choice after onboarding, set `LLM_BACKEND=codex-cli` in `.env`. `LLM_MODEL` is
+In the local onboarding wizard, select **OpenAI Codex** as the AI assistant to read your résumé and
+prepare screening answers. If an earlier provider failed, choose Codex and **Read resume again**;
+the saved PDF does not need to be uploaded again. Saving job preferences with Codex also sets
+`LLM_BACKEND=codex-cli` for job scoring. `LLM_MODEL` is
 optional. Use a current Codex CLI (tested with 0.172.0); the adapter uses `codex exec` in an
-ephemeral, read-only session. This setting selects the shared text backend, not the installer,
+ephemeral, read-only session. The shared text backend does not select the installer,
 browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
 
 ### Applying on Naukri
