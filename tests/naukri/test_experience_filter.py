@@ -14,8 +14,11 @@ fallback to the query endpoint is the point of these tests, not a detail.
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
+from selenium.webdriver.common.by import By
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -42,15 +45,29 @@ def _page(cards):
 class _Driver:
     """Enough of a driver for _collect_pages: it serves pages by URL."""
 
-    def __init__(self, pages_by_url, default=""):
+    def __init__(self, pages_by_url, default="", redirects=None, controls=None):
         self.pages_by_url = pages_by_url
         self.default = default
         self.requested = []
         self.page_source = ""
+        self.redirects = redirects or {}
+        self.controls = controls or {}
 
     def get(self, url):
         self.requested.append(url)
-        self.page_source = self.pages_by_url.get(url, self.default)
+        self.current_url = self.redirects.get(url, url)
+        self.page_source = self.pages_by_url.get(self.current_url, self.default)
+
+    def find_element(self, by, selector):
+        if (by, selector) == (By.TAG_NAME, "body"):
+            states = self.controls.get(self.current_url, ["Sort by: Date\nExperience\n3\n0 Yrs"])
+            self.rendered = states.pop(0) if len(states) > 1 else states[0]
+            return SimpleNamespace(text=self.rendered)
+        if (by, selector) == (By.ID, "filter-sort") and "Sort by:" in self.rendered:
+            return SimpleNamespace(text=self.rendered.split("Sort by:", 1)[1].splitlines()[0].strip())
+        if by == By.CSS_SELECTOR and "srp-jobtuple-wrapper" in self.page_source:
+            return SimpleNamespace()
+        raise NoSuchElementException(selector)
 
 
 @pytest.fixture
@@ -58,15 +75,22 @@ def no_wait(monkeypatch):
     """Cards are present the moment the page is served, so skip the render wait."""
 
     class _Wait:
-        def __init__(self, driver, timeout):
-            pass
+        def __init__(self, driver, timeout, **kwargs):
+            self.driver = driver
 
-        def until(self, condition):
-            return True
+        def until(self, condition, message=""):
+            for _ in range(3):
+                try:
+                    result = condition(self.driver)
+                except NoSuchElementException:
+                    continue
+                if result:
+                    return result
+            raise TimeoutException(message)
 
-    monkeypatch.setattr(sources, "WebDriverWait", _Wait)
+    monkeypatch.setattr(sources.search_page, "WebDriverWait", _Wait)
     monkeypatch.setattr(sources, "human_pause", lambda *a, **k: None)
-    monkeypatch.setattr(sources, "safe_get", lambda driver, url: bool(driver.get(url) or True))
+    monkeypatch.setattr(sources.search_page, "safe_get", lambda driver, url: bool(driver.get(url) or True))
 
 
 SLUG_P1 = (
@@ -112,10 +136,10 @@ def test_a_keyword_with_no_sluggable_characters_still_searches():
     assert "pageNo=2" in url
 
 
-def test_the_filter_only_goes_on_the_slug_url():
-    """The query endpoint drops `experience`, so putting it there is misleading."""
+def test_filter_is_opt_in_for_both_endpoints():
     assert "experience=3" in sources._slug_search_url("AI Engineer", "", 1, True, 3)
     assert "experience" not in sources._search_url("AI Engineer", "", 1, True)
+    assert "experience=3" in sources._search_url("AI Engineer", "", 1, True, 3)
 
 
 def test_the_slug_url_is_the_one_measured_to_work():
@@ -153,13 +177,14 @@ def test_every_page_of_a_keyword_stays_filtered(no_wait):
 
 def test_a_keyword_with_no_slug_page_falls_back_instead_of_vanishing(no_wait):
     """The failure that had slug URLs reverted: zero cards, no error, keyword lost."""
-    driver = _Driver({QUERY_P1: _page([1, 2, 3])}, default="<html><body></body></html>")
+    fallback = QUERY_P1 + "&experience=3"
+    driver = _Driver({fallback: _page([1, 2, 3])}, default="<html><body></body></html>")
 
     jobs = sources.collect_from_search(
         driver, "AI Engineer", pages=1, experience=3
     )
 
-    assert driver.requested == [SLUG_P1, QUERY_P1]
+    assert driver.requested == [SLUG_P1, fallback]
     assert [job.job_id for job in jobs] == [
         sources.job_id_from_url("/job-listings-%d" % n) for n in (1, 2, 3)
     ]
@@ -181,6 +206,68 @@ def test_zero_experience_uses_the_query_endpoint(no_wait):
     sources.collect_from_search(driver, "AI Engineer", pages=1, experience=0)
 
     assert driver.requested == [QUERY_P1]
+
+
+def test_page_two_repairs_only_after_a_multi_city_redirect(no_wait):
+    base = "https://www.naukri.com/ai-research-engineer-jobs"
+    query = "?k=ai%20research%20engineer&l=Bengaluru%2C%20Pune&sort=f&experience=3"
+    redirected = base + "-in-bengaluru-2"
+    repaired = redirected + "?sort=f&experience=3"
+    driver = _Driver(
+        {base + query: _page([1]), redirected: _page([99]), repaired: _page([2])},
+        redirects={base + "-2" + query: redirected},
+        controls={repaired: ["Loading", "Sort by: Date\nExperience\n3\n0 Yrs"]},
+    )
+    jobs = sources.collect_from_search(driver, "AI Research Engineer", "Bengaluru, Pune", 2, True, 3)
+    assert [job.job_id for job in jobs] == ["1", "2"]
+    assert driver.requested == [base + query, base + "-2" + query, repaired]
+
+
+@pytest.mark.parametrize("controls", [
+    "Sort by: Relevance\nDate\nExperience\n3\n0 Yrs",
+    "Sort by: Date\nExperience\n30\n0 Yrs",
+    "Sort by: Date\nAI Engineer\n3 years of experience",
+])
+def test_correct_url_is_insufficient_if_page_two_controls_disagree(no_wait, controls):
+    driver = _Driver({SLUG_P1: _page([1]), SLUG_P2: _page([99])}, controls={SLUG_P2: [controls]})
+    jobs = sources.collect_from_search(driver, "AI Engineer", pages=2, experience=3)
+    assert [job.job_id for job in jobs] == ["1"]
+
+
+@pytest.mark.parametrize("landing", [SLUG_P1, "https://other.example/ai-engineer-jobs-2", "https://www.naukri.com/login"])
+def test_wrapped_or_non_search_pages_do_not_count(no_wait, landing):
+    driver = _Driver({landing: _page([99]), SLUG_P1: _page([1])}, redirects={SLUG_P2: landing})
+    jobs = sources.collect_from_search(driver, "AI Engineer", pages=3, experience=3)
+    assert [job.job_id for job in jobs] == ["1"]
+    assert driver.requested == [SLUG_P1, SLUG_P2]
+
+
+def test_filtered_fallback_stops_if_the_site_strips_the_repair_again(no_wait):
+    keyword = "C++ RAG"
+    query = "?k=C%2B%2B%20RAG&l=Pune&sort=f&experience=3"
+    generic = "https://www.naukri.com/c-rag-jobs-in-india" + query
+    canonical = "https://www.naukri.com/c-rag-jobs-in-pune"
+    repaired = canonical + "?k=C%2B%2B%20RAG&sort=f&experience=3"
+    driver = _Driver({canonical: _page([99])}, redirects={generic: canonical, repaired: canonical})
+    jobs = sources.collect_from_search(driver, keyword, "Pune", pages=1, experience=3)
+    assert jobs == []
+    assert driver.requested[1:] == [generic, repaired]
+
+
+def test_repeated_results_stop_pagination_even_if_url_does_not_wrap(no_wait):
+    driver = _Driver({SLUG_P1: _page([1, 2]), SLUG_P2: _page([2, 1])})
+    jobs = sources.collect_from_search(driver, "AI Engineer", pages=3, experience=3)
+    assert [job.job_id for job in jobs] == ["1", "2"]
+    assert driver.requested == [SLUG_P1, SLUG_P2]
+
+
+@pytest.mark.parametrize("location", ["", "Pune"])
+def test_redirect_to_an_unrequested_city_is_not_a_repair_target(no_wait, location):
+    query = QUERY_P1 if not location else QUERY_P1.replace("&sort=", "&l=Pune&sort=")
+    other_city = "https://www.naukri.com/ai-engineer-jobs-in-hyderabad"
+    driver = _Driver({other_city: _page([99])}, redirects={query: other_city})
+    assert sources.collect_from_search(driver, "AI Engineer", location, pages=1) == []
+    assert driver.requested == [query]
 
 
 def test_collect_candidates_passes_the_configured_experience(monkeypatch):
