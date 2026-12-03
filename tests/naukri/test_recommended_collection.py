@@ -107,3 +107,10 @@ def test_mixed_render_does_not_relabel_leftover_cards():
     driver.transitions[PEERS] = [(PEERS, driver.ids + ['fresh'])]
     jobs = sources.collect_from_recommended(driver, PEERS, max_pages=0)
     assert [(j.job_id, j.source) for j in jobs] == [('fresh', 'recommended:' + PEERS)]
+
+
+def test_handpicked_cards_reappearing_after_empty_render_are_not_peer_cards():
+    driver = Listing()
+    driver.transitions[PEERS] = [(PEERS, []), (PEERS, driver.ids), (PEERS, ['actual-peer'])]
+    jobs = sources.collect_from_recommended(driver, PEERS, max_pages=0)
+    assert [(j.job_id, j.source) for j in jobs] == [('actual-peer', 'recommended:' + PEERS)]

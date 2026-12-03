@@ -430,8 +430,6 @@ def collect_from_recommended(
             if not soup.select_one(active_selector):
                 return []
             cards, _ = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
-            if not cards:
-                previous_ids.clear()
             return [
                 card for card in cards
                 if (job_id := card.get("data-job-id")) and job_id not in previous_ids
