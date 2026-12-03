@@ -76,6 +76,8 @@ def test_missing_codex_does_not_select_another_service(tmp_path, monkeypatch):
 
 
 def test_codex_stops_spending_calls_after_a_usage_limit(monkeypatch, caplog):
+    from sites_bot import browser_agent
+
     attempts = []
 
     def limited(cmd, **kwargs):
@@ -84,8 +86,10 @@ def test_codex_stops_spending_calls_after_a_usage_limit(monkeypatch, caplog):
 
     monkeypatch.setattr(subprocess, "run", limited)
     monkeypatch.setattr(llm, "_out_of_quota", "")
+    monkeypatch.setattr(browser_agent, "_started", 0)
     client = llm.CodexCLIClient(Settings())
     assert client.complete_json("score", "{}") is None
     assert client.complete_json("score again", "{}") is None
     assert len(attempts) == 1
+    assert browser_agent.reserve_task(Settings(browser_agent=True, browser_agent_limit=1))
     assert "candidate@example.test" not in caplog.text

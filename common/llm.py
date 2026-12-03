@@ -249,12 +249,13 @@ class CodexCLIClient(LLMClient):
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.quota_exhausted = False
 
     def available(self) -> bool:
         return shutil.which("codex") is not None
 
     def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
-        if out_of_quota():
+        if self.quota_exhausted:
             return None
         cmd = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
                "--sandbox", "read-only", "-c", 'web_search="disabled"', "-c", "mcp_servers={}"]
@@ -279,8 +280,9 @@ class CodexCLIClient(LLMClient):
             # stderr can echo the whole input. Never log it or treat it as an answer.
             for line in result.stderr.splitlines():
                 if line.startswith("ERROR:") and _OUT_OF_QUOTA.search(line):
-                    note_out_of_quota("Codex CLI usage limit reached")
-                    break
+                    self.quota_exhausted = True
+                    logger.warning("Codex CLI usage limit reached; skipping further calls on this client")
+                    return None
             logger.warning("Codex CLI exited with code %s; check `codex login status` and CLI version",
                            result.returncode)
             return None
