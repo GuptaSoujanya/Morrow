@@ -1,10 +1,10 @@
-"""Ask the claude or kiro command line for a piece of writing, with web search on.
+"""Ask a selected command-line AI for a piece of writing, with optional web search.
 
 The morning pipeline uses this to write the day's study notes and the briefing
 agents' files. The CLI only gets web tools; it answers on stdout and the pipeline
 checks the text before writing any file, so a bad answer never lands on disk.
 
-    PIPELINE_AI_CLI=both|claude|kiro   (default: both; the briefing agents then ask claude
+    PIPELINE_AI_CLI=both|claude|kiro|grok (default: both; the briefing agents then ask claude
                                         and kiro and merge the two answers, see team())
     PIPELINE_AI_TIMEOUT_S=1800    (seconds one answer may take; web research can be slow)
 """
@@ -20,7 +20,7 @@ import tempfile
 import time
 from typing import List, Optional
 
-from . import codex_cli
+from . import codex_cli, grok_cli
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +39,16 @@ class QuotaError(AIError):
     """The CLI stopped because the model's session or usage limit was hit; wait, do not retry per job."""
 
 
+def requested_cli(wanted: Optional[str] = None) -> str:
+    """Resolve flag over environment without substituting another installed provider."""
+    return (wanted or os.getenv("PIPELINE_AI_CLI") or "both").strip().lower()
+
+
 def chosen_cli(wanted: Optional[str] = None) -> str:
     """The CLI to use: the one asked for, else claude, else kiro-cli."""
-    wanted = (wanted or os.getenv("PIPELINE_AI_CLI") or "").strip().lower()
+    wanted = requested_cli(wanted)
+    if wanted in ("grok", "grok-cli"):
+        return "grok" if grok_cli.executable() else ""
     if wanted == "both":
         wanted = ""
     if wanted in ("kiro", "kiro-cli"):
@@ -55,8 +62,8 @@ def chosen_cli(wanted: Optional[str] = None) -> str:
 
 
 def team(wanted: Optional[str] = None) -> List[str]:
-    """The CLIs that research together: every installed one for 'both' (the default), else the one asked for."""
-    wanted = (wanted or os.getenv("PIPELINE_AI_CLI") or "both").strip().lower()
+    """For 'both' use installed Claude and Kiro; otherwise use only the requested CLI."""
+    wanted = requested_cli(wanted)
     if wanted == "both":
         return [cli for cli, binary in (("claude", "claude"), ("kiro", "kiro-cli")) if shutil.which(binary)]
     chosen = chosen_cli(wanted)
@@ -68,6 +75,8 @@ def command_for(cli: str, prompt: str, web: bool = True) -> List[str]:
     if cli == "kiro":
         trust = "--trust-tools=web_search,web_fetch" if web else "--trust-tools="
         return ["kiro-cli", "chat", "--no-interactive", trust, prompt]
+    if cli != "claude":
+        raise AIError(f"{cli} does not support a standalone command line")
     # Web research only (or nothing): no shell, no file edits.
     tools = ["--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch", "WebFetch"] if web else ["--tools", ""]
     command = ["claude", "-p", prompt] + tools + [
@@ -92,7 +101,7 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
     # Codex is an explicit text-only choice for onboarding, not a research agent.
     chosen = 'codex' if cli == 'codex' and not web else chosen_cli(cli)
     if not chosen:
-        raise AIError("neither claude nor kiro-cli is on PATH (or PIPELINE_AI_CLI names a missing one)")
+        raise AIError(f"No AI CLI available for selection: {requested_cli(cli)}")
     logger.info("Asking %s (this can take a few minutes)...", chosen)
     with ExitStack() as resources:
         if chosen == 'codex':
@@ -102,6 +111,13 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
             stream.write(prompt)
             stream.seek(0)
             cmd, stdin, env = codex_cli.command(), stream, codex_cli.environment()
+        elif chosen == 'grok':
+            try:
+                cmd, cwd, env = resources.enter_context(grok_cli.invocation(
+                    prompt, model=os.getenv('PIPELINE_AI_MODEL', ''), web=web))
+            except OSError:
+                raise AIError('Cannot prepare an isolated Grok invocation; check your local login and configuration.') from None
+            stdin = subprocess.DEVNULL
         else:
             cmd, stdin, env, cwd = command_for(chosen, prompt, web), subprocess.DEVNULL, None, None
         try:
@@ -117,6 +133,14 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
             raise AIError('Codex returned no usable answer; check codex login status and usage.')
         from .llm import note_out_of_quota
 
+        if chosen == 'grok':
+            from .llm import _OUT_OF_QUOTA
+
+            # Diagnostics may echo the request. Record only the quota condition, never its text.
+            if _OUT_OF_QUOTA.search((stderr or '') + '\n' + out):
+                note_out_of_quota('Grok usage limit reached')
+                raise QuotaError('Grok usage limit reached')
+            raise AIError('Grok returned no usable answer; check your sign-in and usage.')
         tail = (stderr or out or "no output")[-400:]
         if note_out_of_quota(stderr or out or ""):
             raise QuotaError("%s is out of quota: %s" % (chosen, tail))
