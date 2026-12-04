@@ -409,9 +409,10 @@ def cli_order(wanted: Optional[str] = None, which: Callable[[str], Optional[str]
     text = (wanted or "").strip().lower()
     if text in ("", "auto"):
         text = (os.getenv("AUTOFIX_CLI") or "").strip().lower()
-    if text in ("", "auto") and (os.getenv("PIPELINE_AI_CLI") or "").strip().lower() == "grok":
+    if text in ("", "auto") and (os.getenv("PIPELINE_AI_CLI") or "").strip().lower() in ("grok", "grok-cli"):
         return ["grok"]
     names = [part.strip() for part in text.split(",") if part.strip()] if text and text != "auto" else list(CLIS)
+    names = ["grok" if name == "grok-cli" else name for name in names]
     return [name for name in names if name == "grok" or (name in BINARIES and which(BINARIES[name]))]
 
 

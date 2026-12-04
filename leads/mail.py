@@ -472,6 +472,7 @@ def run_browser(settings: Settings, profile: Profile, client: Any, days: int, li
     counts = _empty_counts()
     if not dry_run and settings.leads_auto_reply and browser_agent.backend_problem(settings):
         counts["failed"] = 1
+        counts["agent_unavailable"] = 1
         return counts
     profiles = gmail_browser.candidate_profiles(settings)
     if not profiles:
@@ -571,7 +572,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         total = counts
     if not args.dry_run:
         report.update_quietly(settings)
-    return EXIT_OK
+    return EXIT_CONFIG if total.get("agent_unavailable") else EXIT_OK
 
 
 if __name__ == "__main__":

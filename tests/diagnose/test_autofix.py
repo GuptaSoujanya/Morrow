@@ -153,6 +153,29 @@ def test_grok_only_refuses_before_worktree_or_execution(tmp_path, monkeypatch, d
     blocked.assert_not_called()
 
 
+@pytest.mark.parametrize("source", ["--cli", "AUTOFIX_CLI", "PIPELINE_AI_CLI"])
+def test_standalone_grok_cli_alias_leaves_tasks_for_manual_review(tmp_path, monkeypatch, source):
+    day = tmp_path / "2026-11-11"
+    day.mkdir()
+    (day / "diagnostics.json").write_text(json.dumps({"causes": CAUSES}))
+    monkeypatch.setattr(autofix.config, "load_settings", lambda _: SimpleNamespace(report_dir=str(tmp_path)))
+    (tmp_path / "claude").touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("AUTOFIX_CLI", "auto")
+    monkeypatch.setenv("PIPELINE_AI_CLI", "claude")
+    flags = ["--dry-run", "--no-settings", "--no-answers"]
+    if source == "--cli":
+        flags += ["--cli", "grok-cli"]
+    else:
+        monkeypatch.setenv(source, "grok-cli")
+
+    assert autofix.main(flags) == autofix.EXIT_OK
+    report = json.loads((day / autofix.DRY_JSON_NAME).read_text())
+    assert report["clis"] == ["grok"]
+    assert report["code"]["tasks"] and not report["code"]["attempts"]
+    assert report["failed_steps"] and "Grok" in report["trail"][-1]["verify"]
+
+
 def _repo(tmp_path):
     repo = tmp_path / "repo"
     (repo / "common").mkdir(parents=True)
