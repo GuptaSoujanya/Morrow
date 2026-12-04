@@ -254,6 +254,26 @@ def test_company_cap_ignores_suffix_and_case_differences(fake_naukri, tmp_path):
     )
 
 
+def test_company_slots_in_preview_keep_failed_roles_replaceable(fake_naukri, tmp_path, caplog):
+    install, attempted = fake_naukri
+    install([_scored(90, 1, "old", "Soul AI")], {})
+    assert _run(tmp_path, _settings()).applied == 1
+    queue = [_scored(90, 1, "first", "Soul AI Pvt Ltd"),
+             _scored(85, 1, "backup", "SOUL AI"), _scored(80, 1, "other")]
+    install(queue, {"first": ApplyStatus.ABSTAINED})
+    attempted.clear()
+    caplog.set_level("INFO", logger=cli.logger.name)
+    for cap, expected in [(2, ["first", "other"]), (1, ["other"]), (0, ["first", "backup", "other"])]:
+        caplog.clear()
+        _run(tmp_path, _settings(dry_run=True, max_per_company=cap))
+        links = [r.getMessage().strip() for r in caplog.records if r.getMessage().strip().startswith("https://")]
+        assert links == ["https://www.naukri.com/job-listings-" + jid for jid in expected]
+        assert not attempted
+    summary = _run(tmp_path, _settings(max_per_company=2))
+    assert attempted == ["first", "backup", "other"]
+    assert summary.applied == 2
+
+
 def test_external_roles_survive_an_interrupted_run(fake_naukri, tmp_path, monkeypatch):
     """The worklist is written as roles are found, not after the loop ends.
 
