@@ -219,7 +219,7 @@ class Memory:
     def _run_options(options: Dict[str, Any]) -> Dict[str, Any]:
         """Only replayable, non-secret CLI choices belong in a checkpoint."""
         safe = {}
-        if options.get("cli") in ("both", "claude", "kiro"):
+        if options.get("cli") in ("both", "claude", "kiro", "grok"):
             safe["cli"] = options["cli"]
         for key in ("agents", "bots"):
             value = options.get(key)

@@ -48,7 +48,8 @@ in .env. Runs that include bots inherit DRY_RUN from settings; --dry-run always
 previews, and previews never complete a checkpoint. Study-only runs keep saving
 their lessons and progress independently of the application setting.
 The briefing agents ask claude and kiro-cli together and merge their answers;
-the other writing stages use claude (--cli claude|kiro or PIPELINE_AI_CLI picks one).
+the other writing stages use the first available of those. Select one writing
+and research provider with --cli claude|kiro|grok or PIPELINE_AI_CLI.
 """
 
 import argparse
@@ -64,7 +65,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from common import memory as memory_module
+from common import ai_cli, memory as memory_module
 from common.browser_lanes import BOARD_LANES
 from common.pipeline_diagnostics import StageDiagnostics, sanitize_detail
 from common.run import (EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_OK, EXIT_QUOTA, configure_logging,
@@ -308,10 +309,12 @@ def build_stages(args: argparse.Namespace, boards: List[str]) -> List[Stage]:
         # after the lanes have released the browser and before the audit counts what it answered.
         stages.append(Stage("leads:mail", lambda: _mail_leads(dry + common), final=True))
     # Read-only funnel audit; the lanes hold the browser profiles during a run, so pages are skipped here.
-    stages.append(Stage("diagnose", lambda: _diagnose(common + ["--skip-browser"]), final=True))
-    # Applies the audit's settings and answer fixes and hands its code fixes to a local coding CLI
-    # (opencode, else claude, else kiro). AUTOFIX=false turns it into a report of what would change.
-    stages.append(Stage("autofix", lambda: _autofix(common), final=True))
+    grok = ai_cli.requested_cli(args.cli) in ("grok", "grok-cli")
+    review = ["--llm-backend", "grok-cli"] if grok and (args.cli or not os.getenv("LLM_BACKEND")) else []
+    stages.append(Stage("diagnose", lambda: _diagnose(common + ["--skip-browser"] + review), final=True))
+    auto_coder = (os.getenv("AUTOFIX_CLI") or "").strip().lower() in ("", "auto")
+    coder = ["--cli", "grok"] if auto_coder and grok else []
+    stages.append(Stage("autofix", lambda: _autofix(common + dry + coder), final=True))
     stages.append(Stage('research:companies', lambda: _company_research(args), final=True))
     return stages
 
@@ -569,7 +572,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="run the selected stages again even when done today (use with --only)")
     parser.add_argument("--skip", action="append", default=[], metavar="STAGE", help="leave this stage or group out")
     parser.add_argument("--dry-run", action="store_true", help="pass --dry-run to the bots and record nothing")
-    parser.add_argument("--cli", choices=("both", "claude", "kiro"),
+    parser.add_argument("--cli", choices=("both", "claude", "kiro", "grok"),
                         help="AI CLI(s): both (default) has the briefing agents ask claude and kiro and merge")
     parser.add_argument("--done", action="store_true", help="with learn: mark today's study day finished")
     parser.add_argument("--agents", type=int, default=AGENTS_AT_ONCE, metavar="N",
@@ -616,6 +619,8 @@ def main(argv: Optional[List[str]] = None, today: Optional[date] = None) -> int:
         # profile updates, outreach, or resume-dependent generation.
         args.only = ['study']
     onboard_args = ["--env", args.env] if args.env else []
+    if args.cli and args.cli != "both":
+        onboard_args.extend(["--llm-backend", args.cli + "-cli"])
     if args.command == "onboard":
         from common import onboard
         return onboard.main(onboard_args)

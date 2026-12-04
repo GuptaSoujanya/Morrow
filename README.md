@@ -33,7 +33,7 @@
 <br/>
 
 > [!NOTE]
-> **The beta is free.** There's no account, subscription or payment. Your data stays on your machine; it only goes out through the browsers you sign in to and the AI CLI you already use (Claude Code or Kiro).
+> **The local beta is free.** Morrow does not include an AI subscription. Data leaves your machine through the browsers you sign in to and the AI provider you select.
 
 ## ✨ Why Morrow
 
@@ -76,7 +76,7 @@ That's it. `setup.sh` does the following, in order:
 |:---:|---|
 | 1️⃣ | Installs Python 3.11+, Node.js, Poppler and Chrome if they're missing |
 | 2️⃣ | Creates `venv/` and installs the locked Python and dashboard packages |
-| 3️⃣ | Signs you in to **Claude Code** or **Kiro CLI** |
+| 3️⃣ | Signs you in to **Claude Code**, **Kiro CLI** or an installed **xAI Grok Build** CLI |
 | 4️⃣ | Installs the `morrow` command and starts the dashboard |
 | 5️⃣ | Opens **http://127.0.0.1:8100/#/onboarding**, where you upload your resume and confirm your details |
 
@@ -85,7 +85,7 @@ That's it. `setup.sh` does the following, in order:
 
 | Flag | Effect |
 |---|---|
-| `--provider claude\|kiro` | choose the AI CLI without being asked |
+| `--provider claude\|kiro\|grok` | choose the AI CLI without being asked |
 | `--skip-login` | skip the AI CLI sign-in step |
 | `--no-start` | install everything, but don't start the dashboard |
 | `--no-open` | start the dashboard, but don't open the browser |
@@ -106,6 +106,8 @@ scripts/morrow install && morrow start
 ```
 
 </details>
+
+Already use xAI Grok Build? See [Use your Grok subscription](GUIDE.md#use-your-grok-subscription) for sign-in, supported workflows and provider settings.
 
 ### Day to day
 
@@ -304,7 +306,7 @@ The final daily stage, `research:companies`, researches up to 10 remaining emplo
 application lanes finish. A remaining backlog keeps the stage pending for the next continuation.
 Previously researched employers are reused; failed research backs off and stops automatic retries
 after three attempts. Use **Research this company** to refresh a partial, missing or failed record.
-Research uses the configured Claude/Kiro CLI with web tools only and never sends messages.
+Research uses the configured Claude, Kiro or Grok CLI with web tools only and never sends messages.
 
 ```bash
 venv/bin/python -m common.company_research --limit 10       # next pending employers
@@ -362,11 +364,11 @@ Each site runs in its own process with its own Chrome profile. You can also run 
 | **macOS** (Linux works for the bots) | launchd schedules are macOS-only |
 | **Python 3.11+**, **Node 22.19+** | the bots and the dashboard |
 | **Google Chrome** | every bot drives a real browser |
-| **Claude Code** or **Kiro CLI**, signed in | ranking, answers, briefings, writing (no API key needed) |
+| **Claude Code**, **Kiro CLI** or **xAI Grok Build**, signed in | ranking, answers, briefings, writing (no API key needed); [Grok limitations](GUIDE.md#use-your-grok-subscription) |
 | **tectonic** *(optional)* | compiling and tailoring a LaTeX resume |
 | **Docker** *(optional)* | one container per site |
 
-`setup.sh` installs the required ones for you.
+For Grok, only the verified [xAI Grok Build](https://docs.grok.com/build/overview) 1.0.100 Apple Silicon macOS binary is supported. See the [installation and sign-in requirements](GUIDE.md#use-your-grok-subscription); Linux containers cannot use this provider.
 
 ---
 

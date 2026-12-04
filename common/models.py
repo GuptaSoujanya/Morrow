@@ -287,6 +287,7 @@ class AnswerMode:
 class LLMBackend:
     CLAUDE_CLI = "claude-cli"
     CODEX_CLI = "codex-cli"
+    GROK_CLI = "grok-cli"
     KIRO_CLI = "kiro-cli"
     ANTHROPIC = "anthropic"
     NONE = "none"

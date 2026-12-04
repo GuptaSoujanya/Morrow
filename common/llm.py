@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import codex_cli
+from . import ai_cli, codex_cli, grok_cli
 from .stance import EMPLOYER_STANCE
 from .models import (
     Answer,
@@ -64,6 +64,7 @@ def allow_quota_again() -> None:
     """Forget a recorded limit: a new run, or the window has reset."""
     global _out_of_quota
     _out_of_quota = ""
+    ai_cli.grok_quota_exhausted.clear()
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:
@@ -288,6 +289,37 @@ class CodexCLIClient(LLMClient):
         return reply
 
 
+class GrokCLIClient(LLMClient):
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    @property
+    def quota_exhausted(self) -> bool:
+        return ai_cli.grok_quota_exhausted.is_set()
+
+    def available(self) -> bool:
+        return grok_cli.executable() is not None
+
+    def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
+        if self.quota_exhausted:
+            return None
+        request = f"{prompt}\n\nRequired JSON shape:\n{schema_hint}\nReply with one JSON object only."
+        try:
+            output = ai_cli.grok_answer(request, model=self.settings.llm_model, web=False,
+                                        timeout_s=self.settings.llm_timeout_s)
+        except ai_cli.AIError as error:
+            logger.warning("Grok Build: %s", error)
+            return None
+        try:
+            reply = json.loads(output)
+        except (ValueError, RecursionError):
+            reply = None
+        if not isinstance(reply, dict):
+            logger.warning("Grok Build did not return a JSON object")
+            return None
+        return reply
+
+
 class AnthropicClient(LLMClient):
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or Settings()
@@ -362,6 +394,13 @@ class NullClient(LLMClient):
 
 def build_client(settings: Settings) -> LLMClient:
     if settings.llm_backend == LLMBackend.NONE:
+        return NullClient()
+
+    if settings.llm_backend == LLMBackend.GROK_CLI:
+        grok_client = GrokCLIClient(settings)
+        if grok_client.available():
+            return grok_client
+        logger.warning("Requested Grok Build CLI not found on PATH or in ~/.grok/bin")
         return NullClient()
 
     if settings.llm_backend == LLMBackend.CODEX_CLI:
@@ -507,7 +546,7 @@ def _batch_problems(response: Dict[str, Any], job_ids: List[str]) -> List[str]:
 def score_jobs(
     client: LLMClient, profile: Profile, jobs: List[JobPosting]
 ) -> Dict[str, Dict[str, Any]]:
-    if not client.available():
+    if getattr(client, 'quota_exhausted', False) or not client.available():
         return {}
 
     candidate = {
@@ -530,15 +569,20 @@ def score_jobs(
     workers = max(1, getattr(client_settings, "llm_rank_workers", 1))
     batches = [jobs[start : start + batch_size] for start in range(0, len(jobs), batch_size)]
     candidate_json = json.dumps(candidate, ensure_ascii=True)
+    def score(batch):
+        if getattr(client, 'quota_exhausted', False):
+            return {}
+        return _score_batch(client, candidate_json, batch, schema)
+
     if workers == 1 or len(batches) < 2:
-        scored = [_score_batch(client, candidate_json, batch, schema) for batch in batches]
+        for batch in batches:
+            if getattr(client, 'quota_exhausted', False):
+                break
+            results.update(_score_batch(client, candidate_json, batch, schema))
     else:
         with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
-            scored = list(
-                pool.map(lambda batch: _score_batch(client, candidate_json, batch, schema), batches)
-            )
-    for batch_results in scored:
-        results.update(batch_results)
+            for batch_results in pool.map(score, batches):
+                results.update(batch_results)
     return results
 
 
@@ -1033,6 +1077,7 @@ def judge_answer(
 __all__ = [
     "AnthropicClient",
     "ClaudeCLIClient",
+    "GrokCLIClient",
     "KiroCLIClient",
     "LLMClient",
     "NullClient",

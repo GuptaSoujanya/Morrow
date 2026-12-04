@@ -490,6 +490,25 @@ def test_cli_commands(monkeypatch):
         ai_cli.ask("hi")
 
 
+@pytest.mark.parametrize('via_env', [False, True])
+def test_missing_grok_researcher_never_launches_installed_claude(monkeypatch, via_env):
+    monkeypatch.setenv('PIPELINE_AI_CLI', 'grok' if via_env else 'claude')
+    monkeypatch.setattr(ai_cli.shutil, 'which', lambda name: '/fake/claude' if name == 'claude' else None)
+    monkeypatch.setattr(ai_cli.grok_cli, 'executable', lambda: None)
+    monkeypatch.setattr(ai_cli.subprocess, 'Popen', lambda *a, **k: pytest.fail('Unexpected provider launch'))
+    choice = run.parse_args([] if via_env else ['--cli', 'grok']).cli
+    ask = next(iter(learning.researchers(choice).values()))
+    with pytest.raises(ai_cli.AIError, match='grok'):
+        ask('fixture')
+
+
+def test_single_researcher_quota_pauses_briefing():
+    def spent(prompt):
+        raise ai_cli.QuotaError('Grok usage limit reached')
+
+    assert run._ai_stage(lambda: briefing.research(briefing.AGENTS[0], {'grok': spent}, DAY, 'fixture')) == run.EXIT_QUOTA
+
+
 def test_checkpoint_links_profiles_and_jobs(tmp_path):
     from common import memory
 

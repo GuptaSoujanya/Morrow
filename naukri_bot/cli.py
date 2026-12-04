@@ -34,6 +34,7 @@ from common.models import (
     ApplyResult,
     ApplyStatus,
     JobPosting,
+    LLMBackend,
     Profile,
     RunSummary,
     ScoredJob,
@@ -142,7 +143,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--llm-backend",
-        choices=["claude-cli", "codex-cli", "kiro-cli", "anthropic", "none"],
+        choices=[LLMBackend.CLAUDE_CLI, LLMBackend.CODEX_CLI, LLMBackend.GROK_CLI,
+                 LLMBackend.KIRO_CLI, LLMBackend.ANTHROPIC, LLMBackend.NONE],
         default=None,
         help="Which LLM to use for scoring and screening answers.",
     )
@@ -893,6 +895,9 @@ def run(
         def site_blocked(key: str) -> bool:
             return bool(key) and (key in walled or site_failures.get(key, 0) >= SITE_FAILURES_PER_COMPANY)
 
+        def model_out() -> bool:
+            return bool(llm.out_of_quota()) or (isinstance(client, llm.GrokCLIClient) and client.quota_exhausted)
+
         def sites_left() -> bool:
             # A company-site form needs the model for its own-words and judged
             # answers, so once the model is out these postings are worth more
@@ -900,7 +905,7 @@ def run(
             return (settings.external_apply
                     and summary.applied + summary.applied_external < wanted
                     and company_site_tries < settings.external_apply_limit
-                    and not llm.out_of_quota())
+                    and not model_out())
 
         for scored in selected:
             # The requested run limit covers both submission routes. Naukri's
@@ -928,7 +933,7 @@ def run(
                         break
                     logger.warning("%s; going on with company sites only.", closed)
             if not naukri_open and not sites_left():
-                if llm.out_of_quota():
+                if model_out():
                     logger.warning(
                         "The model is out, so the remaining company sites are left for the next run "
                         "(%d tried).", company_site_tries)

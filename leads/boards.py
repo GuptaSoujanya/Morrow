@@ -251,6 +251,8 @@ def answer_lead(driver: Any, settings: Settings, profile: Profile, site: str, le
     from common.browser import safe_get
     from sites_bot import browser_agent
 
+    if problem := browser_agent.backend_problem(settings):
+        return "deferred", problem, {}
     url = lead.get("url") or collect.INBOX_URLS.get(site, "")
     if url and not safe_get(driver, url):
         return "deferred", "The inbox page did not load; it will be retried later.", {}
@@ -361,6 +363,9 @@ def process_board(driver: Any, site: str, settings: Settings, profile: Profile, 
 
     counts: Dict[str, Any] = {"site": site, "state": "", "found": 0, "new": 0, "answered": 0, "needs_you": 0,
                               "deferred": 0, "failed": 0, "skipped": 0, "quota": False}
+    if not dry_run and settings.browser_agent and browser_agent.backend_problem(settings):
+        counts["state"] = "agent_unavailable"
+        return counts
     folder = folder or evidence_dir(settings)
     folder.mkdir(parents=True, exist_ok=True)
     inbox = read_inbox(driver, site, settings, folder)
@@ -453,6 +458,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     configure_logging(args.verbose)
     try:
         settings = config.load_settings(args.env, {"dry_run": True} if args.dry_run else {})
+        if not args.dry_run and settings.browser_agent and browser_agent.backend_problem(settings):
+            return EXIT_CONFIG
         profile = profile_module.load_profile(settings)
     except Exception as exc:
         logger.error("Could not load settings or profile: %s", exc)

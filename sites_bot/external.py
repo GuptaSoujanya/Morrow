@@ -1904,7 +1904,7 @@ def apply_here(
     if recipient:
         result.detail = 'this employer takes applications by email only: %s' % recipient
         return result
-    waiting = site_already_waiting(settings, url, settings.browser_agent)
+    waiting = site_already_waiting(settings, url, settings.browser_agent and not browser_agent.backend_problem(settings))
     if waiting:
         result.status = ApplyStatus.EXTERNAL_SKIPPED
         result.detail = "%s: %s" % (SAME_SITE_WAITING, waiting)
@@ -2336,7 +2336,8 @@ def retry_pending(
     # The same cap the Naukri and board loops keep: open applications per company, every bot counted.
     per_company = ledger.open_per_company()
     home = driver.current_window_handle
-    for entry in [entry for entry in pending_company_sites(settings) if retryable(entry, settings.browser_agent)]:
+    agent_available = settings.browser_agent and not browser_agent.backend_problem(settings)
+    for entry in [entry for entry in pending_company_sites(settings) if retryable(entry, agent_available)]:
         company = (entry.get("company") or "").casefold()
         job = job_from_entry(entry)
         own = guardrails.guard_job(profile, job) or guardrails.own_company(profile, url=entry.get("site", ""))

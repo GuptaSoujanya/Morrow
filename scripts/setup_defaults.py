@@ -11,16 +11,22 @@ from common.connections import chrome_binary
 
 
 def configure(root, provider):
-    if provider not in ('claude', 'kiro'):
-        raise ValueError('Choose claude or kiro.')
+    if provider not in ('claude', 'kiro', 'grok'):
+        raise ValueError('Choose claude, kiro or grok.')
     target = Path(root) / '.env'
     if target.is_symlink():
         raise ValueError('The settings file must be a regular file, not a symbolic link.')
     with locked_file(target):
         original = target.read_text() if target.exists() else '# Local Morrow settings; do not commit.\nDRY_RUN=true\nANSWER_MODE=auto\n'
-        lines = [line for line in original.splitlines() if not re.match(r'^\s*(?:export\s+)?(?:LLM_BACKEND|PIPELINE_AI_CLI)\s*=', line)]
         from dotenv import dotenv_values
         current = dotenv_values(target) if target.exists() else {}
+        replace_keys = ['LLM_BACKEND', 'PIPELINE_AI_CLI']
+        legacy_roles = {'LINKEDIN_WRITER': 'claude', 'LINKEDIN_RESEARCH': 'claude',
+                        'LINKEDIN_CRITIC': 'kiro', 'LINKEDIN_IMAGE': 'claude'}
+        if provider == 'grok' and all(current.get(k) == v for k, v in legacy_roles.items()):
+            replace_keys.extend(legacy_roles)
+        assigned = re.compile(r'^\s*(?:export\s+)?(?:' + '|'.join(replace_keys) + r')\s*=')
+        lines = [line for line in original.splitlines() if not assigned.match(line)]
         binary = chrome_binary()
         if binary and not current.get('CHROME_BINARY'):
             lines.append("CHROME_BINARY='" + binary.replace("'", "\\'") + "'")

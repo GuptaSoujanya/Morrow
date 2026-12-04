@@ -279,7 +279,7 @@ python3 -m naukri_bot [options]
 | `--location LOCATION` | override the search location |
 | `--headless` | no window (login is more likely to be challenged) |
 | `--answer-mode auto\|propose\|ask` | auto: submit grounded answers; propose: log what it would answer, then skip; ask: pause for a human |
-| `--llm-backend claude-cli\|codex-cli\|kiro-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
+| `--llm-backend claude-cli\|codex-cli\|kiro-cli\|grok-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
 | `--early-access` | share interest on Naukri's Early Access roles before applying (saved recruiter searches; costs no apply quota) |
 | `--early-access-limit N` | Early Access roles per run (default 20) |
 | `--early-access-only` | share Early Access interest and stop; no search, no applications |
@@ -477,6 +477,23 @@ the saved PDF does not need to be uploaded again. Saving job preferences with Co
 optional. Use a current Codex CLI (tested with 0.172.0); the adapter uses `codex exec` in an
 ephemeral, read-only session. The shared text backend does not select the installer,
 browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
+
+### Use your Grok subscription
+
+**Compatible build:** Morrow accepts the native Apple Silicon macOS release of **xAI Grok Build 1.0.100** (build `a43f92cc35ed`). Install it from xAI in the standard `~/.grok/bin/grok` location; the installer’s link to `~/.grok/downloads/grok-macos-aarch64` is supported. Morrow ignores `PATH` and checks the binary’s SHA-256 against the exact release verified with X.AI Corporation’s Apple Developer ID. A matching `--version` string is not enough. Other builds, including newer releases, Intel macOS, and Linux/Docker, are not supported until independently verified.
+
+Use `bash setup.sh --provider grok --check` to check prerequisites without signing in. Run `bash setup.sh --provider grok` for sign-in, or add `--skip-login` if already signed in. Setup and runtime launch a private copy of the verified binary. No xAI API key is needed. Selected workflows send their inputs to xAI (including résumé text during onboarding and job facts during scoring), even in a dry run.
+
+| Workflow | Selection |
+| --- | --- |
+| Local onboarding, résumé extraction and screening-answer preparation | Select **Grok** in the dashboard. |
+| Job scoring, screening, tailoring and other shared text completions | `LLM_BACKEND=grok-cli`; leave `LLM_MODEL` blank for Grok’s default. |
+| Study, briefings and company research | `PIPELINE_AI_CLI=grok`, or `--cli grok` when running a stage manually. |
+| LinkedIn article research, drafting, review and card design | Set `LINKEDIN_RESEARCH`, `LINKEDIN_WRITER`, `LINKEDIN_CRITIC` and `LINKEDIN_IMAGE` to `grok`. |
+
+**What is not connected:** Saving Grok in account mode stores a preference; it does not share your local subscription with a server. The privileged browser agent (including profile changes, questionnaires and sending mail) and diagnostic code edits are not supported with Grok. These operations require permissions or spending controls that the text adapter does not provide. Selecting Grok is not consent to run them through Claude.
+
+**Runtime requirements:** Text calls use a temporary workspace and the CLI’s `minimal` sandbox. Verifying the binary does not check your subscription or establish that the sandbox or inference works. If Grok cannot apply the sandbox, stop rather than bypassing it. Use another provider for container runs; do not mount Grok credentials into them.
 
 ### Applying on Naukri
 
@@ -1390,7 +1407,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `none` |
+| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `grok-cli`, `anthropic`, `none` |
 | `LLM_MODEL` | empty | the backend's default model |
 | `LLM_TIMEOUT_S` | 90 | per call |
 | `ANSWER_MODE` | auto | `auto`, `propose`, `ask` |
@@ -1435,7 +1452,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `PLATFORMS` | hirist,instahyre | boards for `sites_bot.platforms` and the pipeline (`cutshort`, `wellfound` too) |
 | `PLATFORM_LIMIT` | 10 | applications per board per run |
 | `COLD_EMAIL_LIMIT` | 10 | drafts per run |
-| `PIPELINE_AI_CLI` | both | `both`, `claude`, `kiro` |
+| `PIPELINE_AI_CLI` | both | `both` (Claude + Kiro), `claude`, `kiro`, `grok` |
 | `PIPELINE_AI_TIMEOUT_S` | 1800 | per agent call |
 | `PIPELINE_AI_MODEL` | empty | model for the pipeline's CLI calls |
 | `PIPELINE_BOTS` | all | lanes at once |

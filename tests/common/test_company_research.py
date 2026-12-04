@@ -95,6 +95,40 @@ def test_claim_prevents_parallel_research(db):
     assert not store.claim(db, item, retry=True)
 
 
+@pytest.mark.parametrize('refresh', [False, True])
+def test_quota_restores_claim_and_stops_before_next_employer(db, refresh):
+    if refresh:
+        research.run(db, limit=1, ask=lambda _: reply(), fetch=page)
+    before = store.catalog(db)
+    calls = []
+
+    def spent(prompt):
+        calls.append(prompt)
+        raise research.ai_cli.QuotaError('Fixture quota exhausted')
+
+    with pytest.raises(research.ai_cli.QuotaError):
+        research.run(db, cli='grok', ask=spent, retry=refresh)
+    assert len(calls) == 1
+    for prior, after in zip(before, store.catalog(db), strict=True):
+        for key in ('company_id', 'status', 'fields', 'updated_at', 'error', 'attempts'):
+            assert after[key] == prior[key]
+
+
+def test_known_scoring_quota_skips_grok_claim_but_allows_other_provider(db, monkeypatch):
+    from contextlib import nullcontext
+    from common import grok_cli, llm
+    from common.models import Settings
+
+    cmd = ['/bin/sh', '-c', "printf 'HTTP 429' >&2; exit 1"]
+    monkeypatch.setattr(grok_cli, 'invocation', lambda *a, **kw: nullcontext((cmd, db.parent, {})))
+    assert llm.GrokCLIClient(Settings()).complete_json('synthetic', '{}') is None
+    with pytest.raises(research.ai_cli.QuotaError):
+        research.run(db, cli='grok-cli', ask=lambda _: pytest.fail('unexpected research call'))
+    with sqlite3.connect(db) as con:
+        assert con.execute('SELECT COUNT(*) FROM company_research').fetchone() == (0,)
+    assert research.run(db, cli='claude', ask=lambda _: reply(), fetch=page)['completed'] == 2
+
+
 def test_expired_lease_and_failure_can_be_retried_without_losing_evidence(db):
     research.run(db, limit=1, ask=lambda _:reply(), fetch=page)
     item = store.catalog(db)[0]

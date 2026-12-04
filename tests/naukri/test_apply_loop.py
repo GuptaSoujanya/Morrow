@@ -540,7 +540,8 @@ def test_one_employers_site_cannot_take_the_whole_company_site_budget(fake_naukr
     assert len(sites) == 2, "after two identical failures the rest of that company's postings are left"
 
 
-def test_company_sites_wait_for_the_next_run_once_the_model_is_out(fake_naukri, tmp_path, monkeypatch):
+@pytest.mark.parametrize('provider', ['claude', 'grok'])
+def test_company_sites_wait_for_the_next_run_once_the_model_is_out(fake_naukri, tmp_path, monkeypatch, provider):
     """Their forms need the model; without it a run turned 53 good postings into errors."""
     from common import llm
     from sites_bot import external as external_module
@@ -558,7 +559,13 @@ def test_company_sites_wait_for_the_next_run_once_the_model_is_out(fake_naukri, 
         return ExternalResult(status=ApplyStatus.APPLIED_EXTERNAL, url=job.url, detail="the site says: applied")
 
     monkeypatch.setattr(external_module, "apply_on_company_site", on_site)
-    llm.note_out_of_quota("You've hit your session limit · resets 3pm (Asia/Calcutta)")
+    if provider == 'grok':
+        from common import ai_cli
+
+        monkeypatch.setattr(llm, 'build_client', llm.GrokCLIClient)
+        ai_cli.grok_quota_exhausted.set()
+    else:
+        llm.note_out_of_quota("You've hit your session limit · resets 3pm (Asia/Calcutta)")
 
     summary = _run(tmp_path, _settings(target_applications=5, external_apply=True, external_apply_limit=4))
 

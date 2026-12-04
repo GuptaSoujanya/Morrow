@@ -305,6 +305,7 @@ def research(agent: Agent, team: Dict[str, learning.Ask], day: date, ctx: str) -
     prompt = prompt_for(agent, ctx, day)
     drafts: Dict[str, str] = {}
     errors = []
+    quota_error = None
     with ThreadPoolExecutor(max_workers=len(team)) as pool:
         futures = {name: pool.submit(_draft, agent, ask, prompt, day) for name, ask in team.items()}
         for name, future in futures.items():
@@ -312,9 +313,13 @@ def research(agent: Agent, team: Dict[str, learning.Ask], day: date, ctx: str) -
                 drafts[name] = future.result()
                 logger.info("[agent %s] %s's draft passed the check", agent.key, name)
             except ai_cli.AIError as exc:
+                if isinstance(exc, ai_cli.QuotaError):
+                    quota_error = exc
                 errors.append("%s: %s" % (name, exc))
                 logger.warning("[agent %s] %s's draft failed: %s", agent.key, name, exc)
     if not drafts:
+        if quota_error is not None:
+            raise quota_error
         raise ai_cli.AIError("; ".join(errors))
     if len(drafts) == 1:
         return next(iter(drafts.values()))
