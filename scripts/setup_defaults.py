@@ -11,8 +11,8 @@ from common.connections import chrome_binary
 
 
 def configure(root, provider):
-    if provider not in ('claude', 'kiro'):
-        raise ValueError('Choose claude or kiro.')
+    if provider not in ('claude', 'kiro', 'grok'):
+        raise ValueError('Choose claude, kiro or grok.')
     target = Path(root) / '.env'
     if target.is_symlink():
         raise ValueError('The settings file must be a regular file, not a symbolic link.')

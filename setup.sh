@@ -4,17 +4,19 @@ set -euo pipefail
 umask 077
 MORROW_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$MORROW_ROOT"
-export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.grok/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 provider=""; login=1; start=1; browser=1; check=0
 usage() {
   cat <<'HELP'
-Usage: bash setup.sh [--provider claude|kiro] [--skip-login] [--no-start] [--no-open] [--check]
+Usage: bash setup.sh [--provider claude|kiro|grok] [--skip-login] [--no-start] [--no-open] [--check]
 
 Installs the dashboard and Python dependencies, guides AI sign-in, and starts
 the local dashboard and bot API at http://127.0.0.1:8100.
 Supported: macOS and Linux. Your saved profile and answers are kept on reruns.
 
 --provider     Choose the AI assistant to install/configure.
+               For Grok Build, install a release for your OS and CPU first:
+               https://docs.grok.com/build/overview (sign in with grok login).
 --skip-login   Keep your existing AI login; do not open a sign-in flow.
 --no-start     Install only. Later: morrow start
 --no-open      Print the dashboard link without opening a browser.
@@ -33,8 +35,16 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-case "$provider" in ''|claude|kiro) ;; *) echo 'Choose --provider claude or --provider kiro.' >&2; exit 2 ;; esac
+case "$provider" in ''|claude|kiro|grok) ;; *) echo 'Choose --provider claude, kiro or grok.' >&2; exit 2 ;; esac
 case "$(uname -s)" in Darwin) platform=darwin ;; Linux) platform=linux ;; *) echo 'Use macOS or Linux for this local browser-automation setup.' >&2; exit 1 ;; esac
+require_grok() {
+  if command -v grok >/dev/null && grok --version >/dev/null 2>&1; then return 0; fi
+  echo 'Missing or incompatible Grok Build CLI. Follow the release instructions at https://docs.grok.com/build/overview for your OS and CPU. Setup looks for grok on PATH or in ~/.grok/bin; sign in with grok login.' >&2
+  return 1
+}
+saved_provider() {
+  venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","grok-cli":"grok"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))'
+}
 find_python() {
   for candidate in python3.12 python3.13 python3.14 python3.11 python3; do
     if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' 2>/dev/null; then
@@ -45,15 +55,22 @@ find_python() {
 }
 node_ok() { command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||a===22&&b>=19?0:1)' 2>/dev/null; }
 if [ "$check" -eq 1 ]; then
+  if [ -z "$provider" ] && [ -x venv/bin/python ] && [ -f .env ]; then provider=$(saved_provider); fi
   failed=0
   for tool in git curl pdftotext; do
     if command -v "$tool" >/dev/null; then echo "Ready: $tool"; else echo "Missing: $tool"; failed=1; fi
   done
   if find_python; then echo "Ready: $python_bin"; else echo 'Missing: Python 3.11+'; failed=1; fi
   if node_ok; then echo 'Ready: Node.js 22.19+'; else echo 'Missing: Node.js 22.19+'; failed=1; fi
-  if command -v claude >/dev/null || command -v kiro-cli >/dev/null; then echo 'Ready: AI assistant installed (sign-in checked when preparing answers)'; else echo 'Missing: Claude or Kiro CLI'; failed=1; fi
+  case "$provider" in
+    grok) if require_grok; then echo 'Ready: Grok Build CLI'; else failed=1; fi ;;
+    claude|kiro) binary=$provider; [ "$provider" != kiro ] || binary=kiro-cli
+      if command -v "$binary" >/dev/null; then echo "Ready: $binary"; else echo "Missing: $binary"; failed=1; fi ;;
+    '') if command -v claude >/dev/null || command -v kiro-cli >/dev/null; then echo 'Ready: AI assistant installed (sign-in checked when preparing answers)'; else echo 'Missing: Claude or Kiro CLI (for Grok Build use --provider grok)'; failed=1; fi ;;
+  esac
   exit "$failed"
 fi
+[ "$provider" != grok ] || require_grok
 echo 'Morrow · local setup'
 echo '1/5 · Checking system tools'
 if ! find_python || ! command -v pdftotext >/dev/null || ! command -v git >/dev/null || ! command -v curl >/dev/null; then
@@ -113,20 +130,21 @@ fi
 venv/bin/python -c 'from common.connections import chrome_binary; import sys; sys.exit(0 if chrome_binary() else "Chrome/Chromium is unavailable. Install it, then retry setup.")'
 echo '3/5 · Connecting your AI assistant'
 if [ -z "$provider" ] && [ -f .env ]; then
-  provider=$(venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))')
+  provider=$(saved_provider)
 fi
 if [ -z "$provider" ]; then
   if command -v claude >/dev/null; then provider=claude
   elif command -v kiro-cli >/dev/null; then provider=kiro
-  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro, default claude]: ' provider; provider=${provider:-claude}
+  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro/grok, default claude]: ' provider; provider=${provider:-claude}
   else provider=claude; fi
 fi
 case "$provider" in
   claude) binary=claude; installer=https://claude.ai/install.sh ;;
   kiro) binary=kiro-cli; installer=https://cli.kiro.dev/install ;;
-  *) echo 'Choose claude or kiro and run setup again.' >&2; exit 2 ;;
+  grok) binary=grok; require_grok ;;
+  *) echo 'Choose claude, kiro or grok and run setup again.' >&2; exit 2 ;;
 esac
-if ! command -v "$binary" >/dev/null; then
+if [ "$provider" != grok ] && ! command -v "$binary" >/dev/null; then
   curl -fL --retry 3 "$installer" -o ".runtime/downloads/$provider-install.sh"
   bash ".runtime/downloads/$provider-install.sh"
 fi
@@ -134,8 +152,10 @@ command -v "$binary" >/dev/null || { echo "Open a new terminal, then run bash se
 if [ "$login" -eq 1 ]; then
   if [ "$provider" = claude ]; then
     if ! claude auth status >/dev/null 2>&1; then claude auth login; fi
-  else
+  elif [ "$provider" = kiro ]; then
     if ! kiro-cli whoami >/dev/null 2>&1; then kiro-cli login; fi
+  else
+    grok login
   fi
 fi
 venv/bin/python scripts/setup_defaults.py "$provider"
