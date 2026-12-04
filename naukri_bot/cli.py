@@ -142,7 +142,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--llm-backend",
-        choices=["claude-cli", "kiro-cli", "anthropic", "none"],
+        choices=["claude-cli", "codex-cli", "kiro-cli", "anthropic", "none"],
         default=None,
         help="Which LLM to use for scoring and screening answers.",
     )
@@ -493,20 +493,28 @@ def _write_external_jobs(
         )
 
 
+def _company_at_cap(key: str, counts: Dict[str, int], limit: int) -> bool:
+    return bool(key) and limit > 0 and counts.get(key, 0) >= limit
+
+
 def _report_plan(
-    selected: List[ScoredJob], ranking_module: Any, settings: Settings
+    selected: List[ScoredJob], open_counts: Dict[str, int], settings: Settings
 ) -> None:
-    # A dry run exists to be read, so it prints the whole queue including
-    # the fallback tiers. A real run prints only what it expects to reach.
-    shown = (
-        selected
-        if settings.dry_run
-        else selected[: max(0, settings.target_applications)]
-    )
+    from .ranking import explain
+
+    projected = open_counts.copy()
+    shortlist = []
+    for scored in selected:
+        key = _company_key(scored.job.company)
+        if _company_at_cap(key, projected, settings.max_per_company):
+            continue
+        shortlist.append(scored)
+        if key:
+            projected[key] = projected.get(key, 0) + 1
+    shown = shortlist if settings.dry_run else shortlist[:max(0, settings.target_applications)]
     logger.info(
-        "--- application plan (%d shown of %d eligible, best first) ---",
-        len(shown),
-        len(selected),
+        "--- application plan (%d shown, best first; %d eligible, %d omitted by employer cap) ---",
+        len(shown), len(selected), len(selected) - len(shortlist),
     )
     for position, scored in enumerate(shown, start=1):
         logger.info(
@@ -517,7 +525,7 @@ def _report_plan(
             scored.job.company or "<no company>",
             scored.job.posted_label or "age unknown",
         )
-        logger.info("      %s", ranking_module.explain(scored))
+        logger.info("      %s", explain(scored))
         logger.info("      via %s", scored.job.source or "unknown source")
         logger.info("      %s", scored.job.url)
 
@@ -631,6 +639,7 @@ def run(
     from . import ranking
     from common import resume as resume_module
     from . import sources
+    from .locations import matches_preferred_location
 
     summary = RunSummary()
     external_module.browser_agent.reset()
@@ -757,6 +766,18 @@ def run(
             summary.quota_after = ledger.quota_used()
             return summary
 
+        if not settings.any_location:
+            before_location = len(candidates)
+            candidates = [job for job in candidates
+                          if matches_preferred_location(job.location, profile.preferred_locations)]
+            summary.outside_preferred_locations = before_location - len(candidates)
+            logger.info("Naukri: dropped %d postings without a preferred work location; %d remain before ranking.",
+                        summary.outside_preferred_locations, len(candidates))
+            if not candidates:
+                logger.warning("No eligible work location. Review the profile's preferred_locations before retrying.")
+                summary.quota_after = ledger.quota_used()
+                return summary
+
         ranked = ranking.rank(profile, candidates, client, settings, source="Naukri")
         summary.ranked = len(ranked)
         summary.not_ranked = len(candidates) - len(ranked)
@@ -834,7 +855,8 @@ def run(
             summary.quota_after = ledger.quota_used()
             return summary
 
-        _report_plan(selected, ranking, settings)
+        per_company = ledger.open_per_company() if settings.max_per_company > 0 else {}
+        _report_plan(selected, per_company, settings)
 
         if settings.dry_run:
             logger.info("Dry run: stopping before the first click.")
@@ -847,7 +869,6 @@ def run(
 
         external_jobs: List[ScoredJob] = []
         external_history = ledger.external_history()
-        per_company: Dict[str, int] = ledger.open_per_company()
         tailoring = settings.tailor_resume and not settings.dry_run
         if tailoring:
             resume_tab = _ResumeTab(driver)
@@ -918,11 +939,7 @@ def run(
             # One prolific poster can list a dozen near-identical roles, each
             # scoring well. Left uncapped they take a large share of the day.
             company_key = _company_key(scored.job.company)
-            if (
-                settings.max_per_company > 0
-                and company_key
-                and per_company.get(company_key, 0) >= settings.max_per_company
-            ):
+            if _company_at_cap(company_key, per_company, settings.max_per_company):
                 logger.info(
                     "Skipping %s @ %s: %d applications already open at this company (cap %d)",
                     scored.job.title,
@@ -1205,6 +1222,7 @@ def _summary_record(summary: RunSummary, settings: Settings) -> Dict[str, Any]:
         "already_applied": summary.already_applied,
         "held_back": summary.held_back,
         "own_company": summary.own_company,
+        "outside_preferred_locations": summary.outside_preferred_locations,
         "eligible": summary.eligible,
         "min_score": settings.min_score,
         "target": settings.target_applications,

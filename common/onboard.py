@@ -362,7 +362,7 @@ class Onboarding:
         self._env("PLATFORMS", ",".join(platforms))
         backend = str(ask("llm_backend", "Model backend for answers and writing",
                           _default_backend(current.llm_backend),
-                          hint="claude-cli and kiro-cli use the CLI on your PATH; anthropic needs ANTHROPIC_API_KEY; "
+                          hint="claude-cli, codex-cli and kiro-cli use the CLI on your PATH; anthropic needs ANTHROPIC_API_KEY; "
                                "none answers only from your own words.")).strip()
         self._env("LLM_BACKEND", backend)
         if backend == LLMBackend.ANTHROPIC and not os.getenv("ANTHROPIC_API_KEY"):

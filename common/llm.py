@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import codex_cli
 from .stance import EMPLOYER_STANCE
 from .models import (
     Answer,
@@ -243,6 +245,49 @@ class KiroCLIClient(ClaudeCLIClient):
         return command + [request]
 
 
+class CodexCLIClient(LLMClient):
+    """Use an existing Codex login for text completions, not as a browser agent."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.quota_exhausted = False
+
+    def available(self) -> bool:
+        return shutil.which("codex") is not None
+
+    def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
+        if self.quota_exhausted:
+            return None
+        request = f"{prompt}\n\nRequired JSON shape:\n{schema_hint}\nReply with one JSON object only."
+        # Keep resume text off argv, and the checkout (including .env) out of the working directory.
+        try:
+            with tempfile.TemporaryDirectory(prefix="morrow-codex-") as cwd:
+                result = subprocess.run(codex_cli.command(self.settings.llm_model), input=request, text=True,
+                                        capture_output=True, cwd=cwd, env=codex_cli.environment(),
+                                        timeout=self.settings.llm_timeout_s)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logger.warning("Codex CLI did not complete (%s)", type(error).__name__)
+            return None
+        if result.returncode:
+            # stderr can echo the whole input. Never log it or treat it as an answer.
+            for line in result.stderr.splitlines():
+                if line.startswith("ERROR:") and _OUT_OF_QUOTA.search(line):
+                    self.quota_exhausted = True
+                    logger.warning("Codex CLI usage limit reached; skipping further calls on this client")
+                    return None
+            logger.warning("Codex CLI exited with code %s; check `codex login status` and CLI version",
+                           result.returncode)
+            return None
+        try:
+            reply = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            reply = None
+        if not isinstance(reply, dict):
+            logger.warning("Codex CLI did not return a JSON object")
+            return None
+        return reply
+
+
 class AnthropicClient(LLMClient):
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or Settings()
@@ -317,6 +362,13 @@ class NullClient(LLMClient):
 
 def build_client(settings: Settings) -> LLMClient:
     if settings.llm_backend == LLMBackend.NONE:
+        return NullClient()
+
+    if settings.llm_backend == LLMBackend.CODEX_CLI:
+        codex_client = CodexCLIClient(settings)
+        if codex_client.available():
+            return codex_client
+        logger.warning("Requested Codex CLI backend is unavailable; install `codex` on PATH")
         return NullClient()
 
     if settings.llm_backend == LLMBackend.ANTHROPIC:

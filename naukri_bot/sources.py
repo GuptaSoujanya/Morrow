@@ -14,16 +14,13 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from common.browser import human_pause, safe_get
 from common.models import JobPosting, Settings
+from naukri_bot import search_page
 
 
 logger = logging.getLogger(__name__)
 
-_SEARCH_CARD_SELECTORS = (
-    "div.srp-jobtuple-wrapper",
-    "div.cust-job-tuple",
-    "article.jobTuple",
-)
 _RECOMMENDED_CARD_SELECTORS = (
+    "article.jobTuple[data-job-id]",
     "div.srp-jobtuple-wrapper",
     "div.cust-job-tuple",
     "[class*='job-tuple']",
@@ -248,78 +245,28 @@ def _matching_cards(soup: BeautifulSoup, selectors: Tuple[str, ...]) -> Tuple[Li
 def _slug_search_url(
     keyword: str, location: str, page: int, sort_by_date: bool, experience: int
 ) -> str:
-    """Build the slug search URL, which is the only one honouring `experience`.
+    return _search_url(keyword, location, page, sort_by_date, experience, curated=True)
 
-    /jobs-in-india?k=... ignores an experience parameter: Naukri redirects it to
-    the canonical slug and drops the filter on the way. Requesting the slug
-    directly keeps it, and the filter is worth having -- unfiltered pages
-    returned 40-70% of cards with a range covering the candidate's experience,
-    filtered ones about 100%.
 
-    Slug pages only exist for terms Naukri has a landing page for, and a missing
-    one serves an empty results page rather than a 404, so the caller must treat
-    zero cards on the first page as "try the query endpoint instead".
-
-    The page number goes in the path, as `-jobs-2`, because `?pageNo=2` is
-    redirected to that path with the whole query string discarded -- so page 2
-    arrived unfiltered and relevance-sorted while the requested URL still read
-    correctly in the log. Measured on /machine-learning-engineer-jobs, page 2:
-    `?pageNo=2` gave 0 of 20 cards covering 3 years and ages of 3-7 days, the
-    path form 20 of 20 and every card posted today.
-    """
+def _search_url(
+    keyword: str, location: str, page: int, sort_by_date: bool, experience: int = 0,
+    *, curated: bool = False,
+) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", keyword.casefold()).strip("-")
-    path = "%s-jobs" % slug if page <= 1 else "%s-jobs-%d" % (slug, page)
-    params = [("k", keyword.casefold())]
+    params = [("k", keyword.casefold() if curated else keyword)]
     if location:
         params.append(("l", location))
     if sort_by_date:
         params.append(("sort", "f"))
     if experience > 0:
         params.append(("experience", str(experience)))
-    return "https://www.naukri.com/%s?%s" % (
-        path,
-        urlencode(params, quote_via=quote),
-    )
-
-
-def _search_url(keyword: str, location: str, page: int, sort_by_date: bool) -> str:
-    """Build a Naukri search URL for keywords with no slug landing page.
-
-    An earlier version built SEO slug paths like ``/llm-engineer-jobs``.  Those
-    landing pages only exist for a curated set of popular terms, so niche
-    keywords 404 - and a 404 still loads cleanly in Selenium, which means the
-    only visible symptom is "zero cards".  ``/jobs-in-india?k=...`` is the real
-    search endpoint; Naukri server-redirects it to whatever slug it considers
-    canonical for that keyword.
-
-    That redirect is the problem: it discards the query string, taking `sort=f`
-    with it, so this endpoint was never date-sorted on any page -- not just the
-    paged ones. Requesting the redirect target directly, `/<slug>-jobs-in-india`
-    with the page number in the path, keeps it. Measured on Machine Learning
-    Engineer: `?k=...&sort=f` gave 6 of 20 cards within 4 days and a 21-day-old
-    oldest, the path form 20 of 20 with everything posted today, and the same
-    on pages 2 and 3.
-
-    Unlike `/<slug>-jobs`, this path is generated from the keyword rather than
-    curated, so an invented keyword still returns its handful of matches. Pages
-    past the last one wrap back to page 1, which the caller deduplicates by job
-    id.
-    """
-    slug = re.sub(r"[^a-z0-9]+", "-", keyword.casefold()).strip("-")
-    params = [("k", keyword)]
-    if location:
-        params.append(("l", location))
-    if sort_by_date:
-        params.append(("sort", "f"))
     if not slug:
-        # Nothing to build a path from, so accept the redirect and its dropped
-        # sort rather than requesting "/-jobs-in-india".
         if page > 1:
             params.append(("pageNo", str(page)))
         return "https://www.naukri.com/jobs-in-india?%s" % urlencode(
             params, quote_via=quote
         )
-    path = "%s-jobs-in-india" % slug
+    path = "%s-jobs" % slug if curated else "%s-jobs-in-india" % slug
     if page > 1:
         path = "%s-%d" % (path, page)
     return "https://www.naukri.com/%s?%s" % (path, urlencode(params, quote_via=quote))
@@ -332,24 +279,23 @@ def collect_from_search(
     """Collect job cards from date-sorted Naukri search pages.
 
     With `experience` set, the slug endpoint is tried first because it is the
-    only one that applies the filter. A slug Naukri has no landing page for
+    measured landing page for common keywords. A slug Naukri has no landing page for
     serves an empty results page rather than an error, so finding nothing on the
     first page falls back to the query endpoint for that keyword rather than
     silently losing it -- the failure that had this approach reverted before.
     """
-    if experience > 0:
+    if experience > 0 and re.search(r"[a-z0-9]", keyword.casefold()):
         jobs = _collect_pages(
             driver, keyword, location, pages, sort_by_date, experience, slug=True
         )
         if jobs:
             return jobs
         logger.info(
-            "No cards from the filtered slug for %r; falling back to the query "
-            "endpoint without the experience filter",
+            "No verified cards from the filtered slug for %r; trying the filtered query endpoint",
             keyword,
         )
     return _collect_pages(
-        driver, keyword, location, pages, sort_by_date, 0, slug=False
+        driver, keyword, location, pages, sort_by_date, experience, slug=False
     )
 
 
@@ -358,37 +304,20 @@ def _collect_pages(
     experience: int, slug: bool
 ) -> List[JobPosting]:
     jobs: List[JobPosting] = []
+    seen_ids = set()
     for page in range(1, max(0, pages) + 1):
         url = (
             _slug_search_url(keyword, location, page, sort_by_date, experience)
             if slug
-            else _search_url(keyword, location, page, sort_by_date)
+            else _search_url(keyword, location, page, sort_by_date, experience)
         )
         if page > 1:
             human_pause()
         try:
-            if not safe_get(driver, url):
-                logger.warning("Could not navigate to search page %s", url)
+            html = search_page.load_search_page(driver, url, page)
+            if html is None:
                 break
-            # Naukri renders search results client-side.  driver.get() returns
-            # as soon as the shell document is ready, so reading page_source
-            # right away finds an empty results container - which is
-            # indistinguishable from "this search has no matches".  Wait for a
-            # card to actually exist before parsing.
-            try:
-                WebDriverWait(driver, 20).until(
-                    EC.presence_of_element_located(
-                        (By.CSS_SELECTOR, ", ".join(_SEARCH_CARD_SELECTORS))
-                    )
-                )
-            except TimeoutException:
-                logger.warning(
-                    "No job cards rendered within 20s on %s - either this search "
-                    "genuinely has no matches, or the card markup changed.",
-                    url,
-                )
-                break
-            soup = BeautifulSoup(driver.page_source, "html5lib")
+            soup = BeautifulSoup(html, "html5lib")
         except TimeoutException as exc:
             logger.warning("Timed out loading search page %s: %s", url, exc)
             break
@@ -399,35 +328,29 @@ def _collect_pages(
             logger.warning("Could not read search page %s: %s", url, exc)
             break
 
-        cards, selector = _matching_cards(soup, _SEARCH_CARD_SELECTORS)
+        cards, selector = _matching_cards(soup, search_page.CARD_SELECTORS)
         if not cards:
             logger.warning("Search page yielded zero cards: %s", url)
             break
         logger.info("Search page %s matched %s (%d cards)", url, selector, len(cards))
-        jobs.extend(_parse_cards(cards, "search:%s" % keyword))
+        previous_count = len(jobs)
+        for job in _parse_cards(cards, "search:%s" % keyword):
+            if job.job_id not in seen_ids:
+                jobs.append(job)
+                seen_ids.add(job.job_id)
+        if len(jobs) == previous_count:
+            logger.info("No new postings on search page %d for %r; stopping pagination", page, keyword)
+            break
     return jobs
-
-
-def _active_tab_id(driver) -> str:
-    selectors = ".tab-list-item.active, .tab-list-item[aria-selected='true']"
-    try:
-        active = driver.find_elements(By.CSS_SELECTOR, selectors)
-        if not active:
-            return "default (unidentified)"
-        tab_id = driver.execute_script(
-            "var n=arguments[0]; while(n && !n.id){n=n.parentElement;} return n && n.id;",
-            active[0],
-        )
-        return str(tab_id) if tab_id else "default (unidentified)"
-    except (WebDriverException, AttributeError) as exc:
-        logger.warning("Could not identify the active recommended tab: %s", exc)
-        return "default (unidentified)"
 
 
 RECOMMENDED_PATH = "/mnjuser/recommendedjobs"
 RECOMMENDED_URL = "https://www.naukri.com" + RECOMMENDED_PATH
 RECOMMENDED_HOMEPAGE = "https://www.naukri.com/mnjuser/homepage"
-RECOMMENDED_TABS = ("profile", "top_candidate", "apply", "preference", "similar_jobs")
+RECOMMENDED_TABS = (
+    "RecoCID_recommended", "RecoCID_peersFavorite", "profile", "top_candidate",
+    "apply", "preference", "similar_jobs",
+)
 
 
 def _current_url(driver) -> str:
@@ -475,7 +398,7 @@ def _reach_recommended(driver, attempts: int = 2) -> bool:
 
 
 def collect_from_recommended(
-    driver, tab_id: str = "top_candidate", max_pages: int = 3
+    driver, tab_id: str = "RecoCID_recommended", max_pages: int = 3
 ) -> List[JobPosting]:
     """Collect cards from a recommended-jobs tab, including lazy-loaded cards.
 
@@ -485,47 +408,45 @@ def collect_from_recommended(
     if RECOMMENDED_PATH not in _current_url(driver) and not _reach_recommended(driver):
         return []
 
-    requested_selector = "div#%s .tab-list-item" % tab_id
-    try:
-        requested_tabs = driver.find_elements(By.CSS_SELECTOR, requested_selector)
-        if requested_tabs:
-            requested_tabs[0].click()
-            human_pause()
-        else:
-            logger.warning(
-                "Recommended tab %s was not found; continuing on active tab %s",
-                tab_id,
-                _active_tab_id(driver),
-            )
-    except (WebDriverException, AttributeError) as exc:
-        logger.warning(
-            "Could not activate recommended tab %s; continuing on active tab %s: %s",
-            tab_id,
-            _active_tab_id(driver),
-            exc,
-        )
-    logger.info("Recommended feed active tab: %s (requested: %s)", _active_tab_id(driver), tab_id)
-
+    requested_selector = f"#{tab_id}.tab-list-item, #{tab_id} .tab-list-item"
+    selected = ":is(.active, [aria-selected='true'])"
+    active_selector = f"#{tab_id}{selected}, #{tab_id} .tab-list-item{selected}"
     latest_cards: List[Any] = []
     try:
-        soup = BeautifulSoup(driver.page_source, "html5lib")
-        latest_cards, selector = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
-        logger.info("Recommended selector %s matched %d cards", selector, len(latest_cards))
-        previous_count = len(latest_cards)
+        requested_tabs = driver.find_elements(By.CSS_SELECTOR, requested_selector)
+        if not requested_tabs:
+            logger.info("Recommended tab %s not present; skipping", tab_id)
+            return []
+
+        before = BeautifulSoup(driver.page_source, "html.parser")
+        previous_ids = set()
+        if not before.select_one(active_selector):
+            old_cards, _ = _matching_cards(before, _RECOMMENDED_CARD_SELECTORS)
+            previous_ids = {card.get("data-job-id") for card in old_cards}
+            requested_tabs[0].click()
+
+        def ready_cards(browser):
+            soup = BeautifulSoup(browser.page_source, "html.parser")
+            if not soup.select_one(active_selector):
+                return []
+            cards, _ = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
+            return [
+                card for card in cards
+                if (job_id := card.get("data-job-id")) and job_id not in previous_ids
+            ]
+
+        latest_cards = WebDriverWait(driver, 20).until(ready_cards)
         for _ in range(max(0, max_pages)):
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight)")
             human_pause()
-            soup = BeautifulSoup(driver.page_source, "html5lib")
-            cards, selector = _matching_cards(soup, _RECOMMENDED_CARD_SELECTORS)
-            logger.info("Recommended selector %s matched %d cards", selector, len(cards))
-            if len(cards) <= previous_count:
+            cards = ready_cards(driver)
+            if len(cards) <= len(latest_cards):
                 break
             latest_cards = cards
-            previous_count = len(cards)
-    except TimeoutException as exc:
-        logger.warning("Timed out while loading recommended cards: %s", exc)
+    except TimeoutException:
+        logger.warning("Timed out waiting for active recommended tab %s with fresh cards", tab_id)
     except WebDriverException as exc:
-        logger.warning("WebDriver failed while loading recommended cards: %s", exc)
+        logger.warning("Could not collect recommended tab %s: %s", tab_id, exc)
     except AttributeError as exc:
         logger.warning("Could not parse recommended cards: %s", exc)
 

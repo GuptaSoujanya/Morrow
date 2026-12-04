@@ -279,7 +279,7 @@ python3 -m naukri_bot [options]
 | `--location LOCATION` | override the search location |
 | `--headless` | no window (login is more likely to be challenged) |
 | `--answer-mode auto\|propose\|ask` | auto: submit grounded answers; propose: log what it would answer, then skip; ask: pause for a human |
-| `--llm-backend claude-cli\|kiro-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
+| `--llm-backend claude-cli\|codex-cli\|kiro-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
 | `--early-access` | share interest on Naukri's Early Access roles before applying (saved recruiter searches; costs no apply quota) |
 | `--early-access-limit N` | Early Access roles per run (default 20) |
 | `--early-access-only` | share Early Access interest and stop; no search, no applications |
@@ -459,6 +459,24 @@ Job scoring, screening answers, profile text and tailoring use an LLM. By defaul
 `LLM_BACKEND=anthropic` (with `ANTHROPIC_API_KEY`) the SDK, and `LLM_BACKEND=none` runs on lexical
 scoring alone, in which case any screening question not already in the answer cache makes the bot skip
 that job.
+
+**Use a ChatGPT subscription for scoring and screening answers:** install the
+[OpenAI Codex CLI](https://developers.openai.com/codex/cli/), run `codex login`, and choose
+**Sign in with ChatGPT**. `codex login status` should say `Logged in using ChatGPT`; usage then
+counts against your plan's Codex allowance. Morrow sends the posting and relevant candidate facts
+to Codex, including in a dry run. To preview matches without submitting applications:
+
+```bash
+venv/bin/python -m naukri_bot --dry-run --llm-backend codex-cli
+```
+
+In the local onboarding wizard, select **OpenAI Codex** as the AI assistant to read your résumé and
+prepare screening answers. If an earlier provider failed, choose Codex and **Read resume again**;
+the saved PDF does not need to be uploaded again. Saving job preferences with Codex also sets
+`LLM_BACKEND=codex-cli` for job scoring. `LLM_MODEL` is
+optional. Use a current Codex CLI (tested with 0.172.0); the adapter uses `codex exec` in an
+ephemeral, read-only session. The shared text backend does not select the installer,
+browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
 
 ### Applying on Naukri
 
@@ -1372,7 +1390,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_BACKEND` | claude-cli | `claude-cli`, `kiro-cli`, `anthropic`, `none` |
+| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `none` |
 | `LLM_MODEL` | empty | the backend's default model |
 | `LLM_TIMEOUT_S` | 90 | per call |
 | `ANSWER_MODE` | auto | `auto`, `propose`, `ask` |

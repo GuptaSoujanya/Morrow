@@ -59,6 +59,7 @@ def _scored(score, days, jid, company=None):
             url="https://www.naukri.com/job-listings-%s" % jid,
             title="Role %s" % jid,
             company=company or "Co %s" % jid,
+            location="Pune",
             posted_days_ago=days,
         ),
         score=score,
@@ -112,7 +113,26 @@ def fake_naukri(monkeypatch, tmp_path):
 
 def _run(tmp_path, settings):
     settings.db_path = str(tmp_path / "test.db")
-    return cli.run(settings, Profile(full_name="T"))
+    return cli.run(settings, Profile(full_name="T", preferred_locations=["Pune"]))
+
+
+@pytest.mark.parametrize('anywhere,expected', [(False, ['s1', 'r1']), (True, ['s1', 's2', 'r1', 'r2'])])
+def test_location_gate_precedes_ranking_and_application(fake_naukri, tmp_path, monkeypatch, anywhere, expected):
+    install, attempted = fake_naukri
+    queue = []
+    for jid, source, location in [('s1', 'search:AI', 'Pune or Mumbai'), ('s2', 'search:AI', 'Mumbai'),
+                                  ('r1', 'recommended:apply', 'Hybrid - Pune'), ('r2', 'recommended:apply', 'Remote')]:
+        scored = _scored(95, 1, jid)
+        scored.job.source, scored.job.location = source, location
+        queue.append(scored)
+    install(queue, {})
+    def rank_input(profile, candidates, *args, **kwargs):
+        assert [job.job_id for job in candidates] == expected
+        return [item for item in queue if item.job in candidates]
+    monkeypatch.setattr(ranking, 'rank', rank_input)
+    summary = _run(tmp_path, _settings(any_location=anywhere))
+    assert sorted(attempted) == sorted(expected)
+    assert summary.outside_preferred_locations == len(queue) - len(expected)
 
 
 def test_loop_draws_more_jobs_when_most_cannot_be_applied_to(fake_naukri, tmp_path):
@@ -232,6 +252,26 @@ def test_company_cap_ignores_suffix_and_case_differences(fake_naukri, tmp_path):
     assert len([j for j in attempted if j.startswith("v")]) == 2, (
         "suffix or case variants were treated as different companies"
     )
+
+
+def test_company_slots_in_preview_keep_failed_roles_replaceable(fake_naukri, tmp_path, caplog):
+    install, attempted = fake_naukri
+    install([_scored(90, 1, "old", "Soul AI")], {})
+    assert _run(tmp_path, _settings()).applied == 1
+    queue = [_scored(90, 1, "first", "Soul AI Pvt Ltd"),
+             _scored(85, 1, "backup", "SOUL AI"), _scored(80, 1, "other")]
+    install(queue, {"first": ApplyStatus.ABSTAINED})
+    attempted.clear()
+    caplog.set_level("INFO", logger=cli.logger.name)
+    for cap, expected in [(2, ["first", "other"]), (1, ["other"]), (0, ["first", "backup", "other"])]:
+        caplog.clear()
+        _run(tmp_path, _settings(dry_run=True, max_per_company=cap))
+        links = [r.getMessage().strip() for r in caplog.records if r.getMessage().strip().startswith("https://")]
+        assert links == ["https://www.naukri.com/job-listings-" + jid for jid in expected]
+        assert not attempted
+    summary = _run(tmp_path, _settings(max_per_company=2))
+    assert attempted == ["first", "backup", "other"]
+    assert summary.applied == 2
 
 
 def test_external_roles_survive_an_interrupted_run(fake_naukri, tmp_path, monkeypatch):

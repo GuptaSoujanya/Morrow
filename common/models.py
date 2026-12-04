@@ -286,6 +286,7 @@ class AnswerMode:
 
 class LLMBackend:
     CLAUDE_CLI = "claude-cli"
+    CODEX_CLI = "codex-cli"
     KIRO_CLI = "kiro-cli"
     ANTHROPIC = "anthropic"
     NONE = "none"
@@ -598,6 +599,7 @@ class RunSummary:
     held_back: int = 0
     # Postings from the current employer, dropped before ranking or refused at apply time.
     own_company: int = 0
+    outside_preferred_locations: int = 0
     # Skipped because max_per_company applications were already open at that employer.
     capped: int = 0
     eligible: int = 0

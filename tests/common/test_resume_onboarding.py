@@ -1,6 +1,7 @@
 """Resume-first intake, grounded drafts, retry and review boundaries."""
 import base64
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -119,6 +120,47 @@ def test_failure_keeps_resume_and_contacts_then_retry_recovers(setup):
     setup.extract_resume({'revision': status['revision'], 'provider': 'claude'})
     assert wait(setup)['extraction']['state'] == 'ready'
     assert setup.status()['provider'] == 'claude'
+
+
+def test_retry_saved_pdf_with_codex_then_prepare_grounded_answers(setup, tmp_path, monkeypatch):
+    from common.answers import AnswerEngine
+    from common.models import Settings
+    from common.profile import load_profile
+
+    setup.path('.env').write_text('PIPELINE_AI_CLI=kiro\nLLM_BACKEND=claude-cli\n')
+    setup.ask = lambda *a, **kw: 'not JSON'
+    upload(setup, provider='claude')
+    failed = wait(setup)
+    assert failed['extraction']['state'] == 'error'
+
+    binary = tmp_path / 'codex'
+    binary.write_text(f'''#!{sys.executable}
+import os, sys
+prompt = sys.stdin.read()
+if 'NAUKRI_PASSWORD' in os.environ or os.path.isfile('.env') or 'Example Candidate' in str(sys.argv):
+    sys.exit(1)
+if 'RESUME:' in prompt and 'Example Candidate' in prompt:
+    print({result()!r} if 'FACTS:' not in prompt else '{{"questions":[{{"field":"phone","question":"Which number should we call?"}}]}}')
+''')
+    binary.chmod(0o700)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('NAUKRI_PASSWORD', 'synthetic')
+    reopened = LocalSetup(setup.root)
+    reopened.extract_resume({'revision': failed['revision'], 'provider': 'codex'})
+    state = wait(reopened)
+    assert state['extraction']['state'] == 'ready' and state['resume'] == failed['resume']
+    saved = reopened.save({'revision': state['revision'], 'profile': state['profile_draft']})
+    assert saved['provider'] == 'codex' and reopened.runtime_environment()['LLM_BACKEND'] == 'codex-cli'
+    assert reopened.runtime_environment()['PIPELINE_AI_CLI'] == 'kiro'
+    reopened.start({'revision': saved['revision']})
+    reopened.worker.join(5)
+    assert reopened.status()['complete']
+    settings = Settings(profile_path=str(reopened.path('user/inputs/profile.yaml')),
+                        resume_path=str(reopened.path('user/resume/onboarding.pdf')),
+                        data_dir=str(reopened.path('user/inputs')))
+    resolver = AnswerEngine(None, None, load_profile(settings), settings)
+    resolver._refresh_fingerprint()
+    assert resolver.book.answer_for('Which number should we call?') == '+91 5555555555'
 
 
 def test_inflight_is_deduplicated_and_cannot_race_profile_writes(setup):
