@@ -6,8 +6,12 @@ Copy only that opaque login into a private home; never parse or log it. A
 refresh in the temporary copy is not written back to the user's login.
 """
 
+import hashlib
 import os
+import platform
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -15,9 +19,43 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 
+# Exact Mach-O verified with codesign --verify --strict against Apple's
+# Developer ID chain, team 5Y6N3AJ54S (X.AI Corporation), id xai-grok-pager.
+# That signed artifact reports grok 1.0.100 (a43f92cc35ed). Do not learn pins
+# from the user's installation or probe an unknown candidate with --version.
+_RELEASE = (192271936, 'e35c309dcda56476eb8866ed1e675e17b0d461a14d917734384ee368683ca68b')
+_UNAVAILABLE = 'Requires the verified xAI Grok Build 1.0.100 release for macOS arm64; see GUIDE.md.'
+
+
+def _verified_executable(snapshot: Optional[Path] = None) -> Optional[str]:
+    if sys.platform != 'darwin' or platform.machine() != 'arm64':
+        return None
+    try:
+        state = Path.home().resolve() / '.grok'
+        link = state / 'bin/grok'
+        binary = link.resolve(strict=True)
+        if binary not in (link, state / 'downloads/grok-macos-aarch64') or not os.access(binary, os.X_OK):
+            return None
+        info = binary.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != _RELEASE[0]:
+            return None
+        if snapshot is not None:
+            # Hash and launch the same private bytes, not a mutable install link.
+            shutil.copyfile(binary, snapshot)
+            binary = snapshot
+        with binary.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != _RELEASE[1]:
+                return None
+        if snapshot is not None:
+            snapshot.chmod(0o500)
+        return str(binary)
+    except (OSError, RuntimeError):  # Missing, unreadable or cyclic install link.
+        return None
+
+
 def executable() -> Optional[str]:
-    found = shutil.which("grok") or shutil.which(str(Path.home() / ".grok/bin/grok"))
-    return os.path.abspath(found) if found else None
+    """Check availability without executing Grok or accessing account state."""
+    return _verified_executable()
 
 
 def _check_policy() -> None:
@@ -40,12 +78,12 @@ def _check_policy() -> None:
 @contextmanager
 def invocation(prompt: str, *, model: str = '', web: bool = False) -> Iterator[tuple[list[str], str, dict[str, str]]]:
     """Yield Popen's argv, cwd and replacement env. Reap the process before exit."""
-    binary = executable()
-    if not binary:
-        raise FileNotFoundError("Grok Build CLI not installed")
     _check_policy()
     # Do not accept TMPDIR pointing into a checkout with .envrc or hooks.
     with tempfile.TemporaryDirectory(prefix="morrow-grok-", dir="/tmp") as root:
+        binary = _verified_executable(Path(root) / 'grok')
+        if not binary:
+            raise FileNotFoundError(_UNAVAILABLE)
         home = Path(root) / "home"
         state = home / ".grok"
         cwd = Path(root) / "work"
@@ -75,3 +113,23 @@ def invocation(prompt: str, *, model: str = '', web: bool = False) -> Iterator[t
         if model:
             cmd.append("--model=" + model)
         yield cmd, str(cwd), env
+
+
+def _setup(action: list[str]) -> int:
+    if action == ['--check']:
+        if executable():
+            return 0
+    elif action == ['--login']:
+        with tempfile.TemporaryDirectory(prefix='morrow-grok-', dir='/tmp') as root:
+            binary = _verified_executable(Path(root) / 'grok')
+            if binary:
+                # Interactive sign-in intentionally uses the user's real home.
+                return subprocess.call([binary, '--no-auto-update', 'login'], cwd=root)
+    else:
+        return 2
+    print(_UNAVAILABLE, file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(_setup(sys.argv[1:]))

@@ -15,8 +15,7 @@
 # container keeps its own Chrome profile in user/docker/browser/: a macOS profile does not open
 # in Linux Chromium. The claude CLI needs CLAUDE_CODE_OAUTH_TOKEN (run `claude setup-token` on
 # your Mac) or ANTHROPIC_API_KEY, in your shell or in .env.
-# Grok Build is opt-in (LLM_BACKEND=grok-cli, PIPELINE_AI_CLI=grok). It is not bundled:
-# use the host setup unless you provide an image with a compatible release and its own login.
+# Grok Build is supported only on an Apple Silicon macOS host, not in these Linux containers.
 #
 # `bots` is the older all-in-one container: the whole pipeline inside one container,
 #   docker compose run --rm --service-ports bots python3 -m pipeline run --bots 4

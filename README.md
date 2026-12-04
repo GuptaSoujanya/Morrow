@@ -368,7 +368,7 @@ Each site runs in its own process with its own Chrome profile. You can also run 
 | **tectonic** *(optional)* | compiling and tailoring a LaTeX resume |
 | **Docker** *(optional)* | one container per site |
 
-For Grok, install [Grok Build](https://docs.grok.com/build/overview) before running `setup.sh --provider grok`.
+For Grok, only the verified [xAI Grok Build](https://docs.grok.com/build/overview) 1.0.100 Apple Silicon macOS binary is supported. See the [installation and sign-in requirements](GUIDE.md#use-your-grok-subscription); Linux containers cannot use this provider.
 
 ---
 

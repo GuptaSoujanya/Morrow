@@ -480,7 +480,9 @@ browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
 
 ### Use your Grok subscription
 
-Use **xAI Grok Build**, not a similarly named third-party API client. Run `grok login` once on the machine running Morrow. Morrow looks on `PATH` and in `~/.grok/bin/grok`; you do not need an xAI API key. Selected workflows send their inputs to xAI (including résumé text during onboarding and job facts during scoring), even in a dry run.
+**Compatible build:** Morrow accepts the native Apple Silicon macOS release of **xAI Grok Build 1.0.100** (build `a43f92cc35ed`). Install it from xAI in the standard `~/.grok/bin/grok` location; the installer’s link to `~/.grok/downloads/grok-macos-aarch64` is supported. Morrow ignores `PATH` and checks the binary’s SHA-256 against the exact release verified with X.AI Corporation’s Apple Developer ID. A matching `--version` string is not enough. Other builds, including newer releases, Intel macOS, and Linux/Docker, are not supported until independently verified.
+
+Use `bash setup.sh --provider grok --check` to check prerequisites without signing in. Run `bash setup.sh --provider grok` for sign-in, or add `--skip-login` if already signed in. Setup and runtime launch a private copy of the verified binary. No xAI API key is needed. Selected workflows send their inputs to xAI (including résumé text during onboarding and job facts during scoring), even in a dry run.
 
 | Workflow | Selection |
 | --- | --- |
@@ -491,7 +493,7 @@ Use **xAI Grok Build**, not a similarly named third-party API client. Run `grok 
 
 **What is not connected:** Saving Grok in account mode stores a preference; it does not share your local subscription with a server. The privileged browser agent (including profile changes, questionnaires and sending mail) and diagnostic code edits are not supported with Grok. These operations require permissions or spending controls that the text adapter does not provide. Selecting Grok is not consent to run them through Claude.
 
-**Runtime requirements:** Use `bash setup.sh --provider grok --skip-login` if already signed in. Containers need their own compatible Grok Build binary and login; the stock image does not include them. Text calls use a temporary workspace and the CLI’s `minimal` sandbox. If Grok reports that it cannot apply the sandbox, stop there: a successful `grok --version` check does not establish that inference works. Test with synthetic text before processing a résumé.
+**Runtime requirements:** Text calls use a temporary workspace and the CLI’s `minimal` sandbox. Verifying the binary does not check your subscription or establish that the sandbox or inference works. If Grok cannot apply the sandbox, stop rather than bypassing it. Use another provider for container runs; do not mount Grok credentials into them.
 
 ### Applying on Naukri
 

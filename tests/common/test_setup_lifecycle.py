@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -46,12 +47,13 @@ def fake_command(path, body):
 
 
 @pytest.mark.parametrize('skip_login', [False, True])
-def test_setup_uses_grok_from_private_bin(tmp_path, skip_login):
+def test_setup_delegates_check_and_login_to_verifier(tmp_path, skip_login):
     script = tmp_path / 'setup.sh'
     script.write_text((ROOT / 'setup.sh').read_text())
     tools = tmp_path / '.runtime/node/bin'
-    for name in ('node', 'npm', 'python3.12', 'pdftotext'):
+    for name in ('node', 'npm', 'pdftotext'):
         fake_command(tools / name, 'exit 0')
+    (tools / 'python3.12').symlink_to(sys.executable)
     for name in ('git', 'curl', 'brew', 'sudo', 'claude', 'kiro-cli'):
         fake_command(tools / name, 'exit 91')
     (tmp_path / 'froned-dashbord').mkdir()
@@ -59,32 +61,47 @@ def test_setup_uses_grok_from_private_bin(tmp_path, skip_login):
     fake_command(tmp_path / 'scripts/morrow', 'exit 0')
     fake_command(tmp_path / 'venv/bin/python', 'exit 0')
     home = tmp_path / 'home'
-    fake_command(home / '.grok/bin/grok', 'echo "$*" >> "$HOME/calls"')
+    fake_command(home / '.grok/bin/grok', 'exit 91')
+    fake_command(tools / 'grok', 'exit 91')
+    verifier = tmp_path / 'common/grok_cli.py'
+    verifier.parent.mkdir()
+    verifier.write_text('import sys\nfrom pathlib import Path\n'
+                        'with (Path.home()/"calls").open("a") as f: print(sys.argv[1], file=f)\n')
     flags = ['--skip-login'] if skip_login else []
     subprocess.run(['/bin/bash', str(script), '--provider', 'grok', '--no-start', *flags],
                    env={'HOME': str(home), 'PATH': '/usr/bin:/bin'}, check=True, timeout=10)
     calls = (home / 'calls').read_text().splitlines()
-    assert calls.count('login') == (0 if skip_login else 1)
-    assert set(calls) <= {'login', '--version'}
+    assert '--check' in calls and calls.count('--login') == (0 if skip_login else 1)
+    if not skip_login:
+        assert calls[-1] == '--login'
 
 
-def test_setup_refuses_incompatible_grok_before_install(tmp_path):
+@pytest.mark.parametrize('flags', [[], ['--check']])
+def test_setup_refuses_impostor_before_install_or_login(tmp_path, flags):
     script = tmp_path / 'setup.sh'
     script.write_text((ROOT / 'setup.sh').read_text())
-    fake_command(tmp_path / '.grok/bin/grok', 'exit 126')
-    run = subprocess.run(['/bin/bash', str(script), '--provider', 'grok'], text=True, capture_output=True,
+    (tmp_path / 'common').mkdir()
+    (tmp_path / 'common/grok_cli.py').symlink_to(ROOT / 'common/grok_cli.py')
+    tools = tmp_path / '.local/bin'
+    body = 'touch "$HOME/ran"; echo "grok 1.0.100 (a43f92cc35ed)"'
+    fake_command(tools / 'grok', body)
+    (tools / 'python3.12').symlink_to(sys.executable)
+    fake_command(tmp_path / '.grok/bin/grok', body)
+    run = subprocess.run(['/bin/bash', str(script), '--provider', 'grok', *flags], text=True, capture_output=True,
                          env={'HOME': str(tmp_path), 'PATH': '/usr/bin:/bin'}, timeout=5)
-    assert run.returncode == 1 and 'release instructions' in run.stderr
+    assert run.returncode == 1 and 'verified xAI Grok Build' in run.stderr
+    assert not (tmp_path / 'ran').exists()
     assert not (tmp_path / '.runtime').exists()
 
 
 @pytest.mark.parametrize('selector', [{'LLM_BACKEND': 'grok-cli'}, {'PIPELINE_AI_CLI': 'grok'}])
 def test_container_missing_grok_fails_before_starting_the_display(tmp_path, selector):
+    fake_command(tmp_path / 'grok', 'echo ran > "$HOME/ran"')
     run = subprocess.run(['/bin/sh', str(ROOT / 'docker/entrypoint.sh'), 'unreachable'],
                          env={'HOME': str(tmp_path), 'PATH': str(tmp_path), **selector},
                          timeout=5, capture_output=True, text=True)
-    assert run.returncode == 1 and 'no working grok binary' in run.stderr
-    assert 'grok login' in run.stderr
+    assert run.returncode == 1 and 'unsupported in Linux containers' in run.stderr
+    assert not (tmp_path / 'ran').exists()
 
 
 @pytest.mark.parametrize('cli', ['claude', 'grok'])

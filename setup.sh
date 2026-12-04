@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 MORROW_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$MORROW_ROOT"
-export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.grok/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 provider=""; login=1; start=1; browser=1; check=0
 usage() {
   cat <<'HELP'
@@ -15,8 +15,8 @@ the local dashboard and bot API at http://127.0.0.1:8100.
 Supported: macOS and Linux. Your saved profile and answers are kept on reruns.
 
 --provider     Choose the AI assistant to install/configure.
-               For Grok Build, install a release for your OS and CPU first:
-               https://docs.grok.com/build/overview (sign in with grok login).
+               For Grok Build, only the pinned macOS arm64 1.0.100 release
+               is supported. See GUIDE.md before installing or signing in.
 --skip-login   Keep your existing AI login; do not open a sign-in flow.
 --no-start     Install only. Later: morrow start
 --no-open      Print the dashboard link without opening a browser.
@@ -38,9 +38,8 @@ done
 case "$provider" in ''|claude|kiro|grok) ;; *) echo 'Choose --provider claude, kiro or grok.' >&2; exit 2 ;; esac
 case "$(uname -s)" in Darwin) platform=darwin ;; Linux) platform=linux ;; *) echo 'Use macOS or Linux for this local browser-automation setup.' >&2; exit 1 ;; esac
 require_grok() {
-  if command -v grok >/dev/null && grok --version >/dev/null 2>&1; then return 0; fi
-  echo 'Missing or incompatible Grok Build CLI. Follow the release instructions at https://docs.grok.com/build/overview for your OS and CPU. Setup looks for grok on PATH or in ~/.grok/bin; sign in with grok login.' >&2
-  return 1
+  find_python || { echo 'Python 3.11+ is required to verify Grok Build.' >&2; return 1; }
+  "$python_bin" -I -S "$MORROW_ROOT/common/grok_cli.py" --check
 }
 saved_provider() {
   venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","grok-cli":"grok"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))'
@@ -141,21 +140,23 @@ fi
 case "$provider" in
   claude) binary=claude; installer=https://claude.ai/install.sh ;;
   kiro) binary=kiro-cli; installer=https://cli.kiro.dev/install ;;
-  grok) binary=grok; require_grok ;;
+  grok) require_grok ;;
   *) echo 'Choose claude, kiro or grok and run setup again.' >&2; exit 2 ;;
 esac
 if [ "$provider" != grok ] && ! command -v "$binary" >/dev/null; then
   curl -fL --retry 3 "$installer" -o ".runtime/downloads/$provider-install.sh"
   bash ".runtime/downloads/$provider-install.sh"
 fi
-command -v "$binary" >/dev/null || { echo "Open a new terminal, then run bash setup.sh --provider $provider again." >&2; exit 1; }
+if [ "$provider" != grok ]; then
+  command -v "$binary" >/dev/null || { echo "Open a new terminal, then run bash setup.sh --provider $provider again." >&2; exit 1; }
+fi
 if [ "$login" -eq 1 ]; then
   if [ "$provider" = claude ]; then
     if ! claude auth status >/dev/null 2>&1; then claude auth login; fi
   elif [ "$provider" = kiro ]; then
     if ! kiro-cli whoami >/dev/null 2>&1; then kiro-cli login; fi
   else
-    grok login
+    "$python_bin" -I -S "$MORROW_ROOT/common/grok_cli.py" --login
   fi
 fi
 venv/bin/python scripts/setup_defaults.py "$provider"

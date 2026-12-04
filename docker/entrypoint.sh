@@ -4,7 +4,6 @@
 # port 6080 (docker-compose.yml publishes it on the site's own port, e.g. 6083 for hirist).
 # With VNC_PASSWORD set the screen asks for it, and port 5900 also takes a VNC client.
 set -e
-export PATH="$PATH:$HOME/.grok/bin"
 if [ -z "${PIPELINE_AI_CLI:-}" ]; then
   case "${LLM_BACKEND:-}" in
     grok-cli) export PIPELINE_AI_CLI=grok ;;
@@ -13,10 +12,8 @@ if [ -z "${PIPELINE_AI_CLI:-}" ]; then
   esac
 fi
 if [ "${LLM_BACKEND:-}" = grok-cli ] || [ "$PIPELINE_AI_CLI" = grok ]; then
-  if ! command -v grok >/dev/null || ! grok --version >/dev/null 2>&1; then
-    echo 'Grok Build was selected but no working grok binary is available inside this container. The stock image does not install it. Run Morrow on the host, or provide a compatible release for this container OS/CPU (https://docs.grok.com/build/overview) and use grok login in that environment.' >&2
-    exit 1
-  fi
+  echo 'Grok Build is unsupported in Linux containers. Use the verified macOS arm64 build on the host, or select another provider.' >&2
+  exit 1
 fi
 rm -f /tmp/.X99-lock
 Xvfb :99 -screen 0 "${SCREEN_SIZE:-1600x1000}x24" -nolisten tcp >/tmp/xvfb.log 2>&1 &
