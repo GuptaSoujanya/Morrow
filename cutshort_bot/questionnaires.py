@@ -279,7 +279,8 @@ def _thread_once_open(driver):
 
 def finish_pending(driver, profile, settings, limit=10):
     """Bounded pass over explicit Pending questionnaire rows; no ordinary messages."""
-    if not settings.browser_agent or limit <= 0 or browser_agent.tasks_left(settings) <= 0:
+    if (not settings.browser_agent or limit <= 0 or browser_agent.tasks_left(settings) <= 0
+            or browser_agent.backend_problem(settings)):
         return []
     results, seen = [], set()
     facts = facts_fingerprint(profile, settings)

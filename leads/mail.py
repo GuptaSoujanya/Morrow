@@ -169,6 +169,8 @@ def browser_send(driver: Any, settings: Settings, profile: Profile, mail: Any, t
     """Reply in the Gmail thread through the browser agent; '' when the reply is visible in the thread."""
     from sites_bot import browser_agent
 
+    if problem := browser_agent.backend_problem(settings):
+        return problem
     if not browser_agent.reserve_task(settings):
         return "no browser-agent task left this run (BROWSER_AGENT off, its limit reached, or the model is out of quota)"
     url = _thread_search(mail.subject)
@@ -465,8 +467,12 @@ def run_browser(settings: Settings, profile: Profile, client: Any, days: int, li
                 dry_run: bool) -> Dict[str, int]:
     """The Gmail the bot's browser is signed in to; the first signed-in profile wins."""
     from common import connections
+    from sites_bot import browser_agent
 
     counts = _empty_counts()
+    if not dry_run and settings.leads_auto_reply and browser_agent.backend_problem(settings):
+        counts["failed"] = 1
+        return counts
     profiles = gmail_browser.candidate_profiles(settings)
     if not profiles:
         logger.warning("No browser profile exists yet; connect Naukri or Google in the dashboard first.")

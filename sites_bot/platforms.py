@@ -945,6 +945,8 @@ def create_profile(driver: Any, board: Board, settings: Settings, profile: Profi
     """
     from .accounts import account_email
 
+    if browser_agent.backend_problem(settings):
+        return False
     if dry_run:
         logger.info("%s: dry run, would create the account and profile; changed nothing.", board.label)
         return True
@@ -987,6 +989,8 @@ def update_profile(driver: Any, board: Board, settings: Settings, profile: Profi
 
     With `create`, a board with no session first gets its account and profile made (create_profile).
     """
+    if browser_agent.backend_problem(settings):
+        return False
     if not board.profile_url:
         logger.warning("%s: no profile page is known; skipping the profile update.", board.label)
         return False
@@ -1076,6 +1080,8 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     configure_logging(args.verbose)
     try:
         settings = config.load_settings(args.env, {"dry_run": True} if args.dry_run else {})
+        if (args.update_profile or args.profile_only or args.create_profile) and browser_agent.backend_problem(settings):
+            return EXIT_CONFIG
         profile = profile_module.load_profile(settings)
     except Exception as exc:
         logger.error("Could not load settings or profile: %s", exc)
