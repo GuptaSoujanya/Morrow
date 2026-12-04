@@ -76,6 +76,7 @@ def harness(monkeypatch, tmp_path):
                     url="https://www.naukri.com/job-listings-j%02d" % index,
                     title="Role",
                     company="Co %d" % index,
+                    location="Pune",
                     posted_days_ago=1,
                 ),
                 score=70.0,
@@ -102,7 +103,7 @@ def harness(monkeypatch, tmp_path):
 
 def _run(tmp_path, settings):
     settings.db_path = str(tmp_path / "t.db")
-    return cli.run(settings, Profile(full_name="T"))
+    return cli.run(settings, Profile(full_name="T", preferred_locations=["Pune"]))
 
 
 def test_no_llm_scores_at_all_sends_nothing(harness, tmp_path):

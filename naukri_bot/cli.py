@@ -631,6 +631,7 @@ def run(
     from . import ranking
     from common import resume as resume_module
     from . import sources
+    from .locations import matches_preferred_location
 
     summary = RunSummary()
     external_module.browser_agent.reset()
@@ -756,6 +757,18 @@ def run(
             )
             summary.quota_after = ledger.quota_used()
             return summary
+
+        if not settings.any_location:
+            before_location = len(candidates)
+            candidates = [job for job in candidates
+                          if matches_preferred_location(job.location, profile.preferred_locations)]
+            summary.outside_preferred_locations = before_location - len(candidates)
+            logger.info("Naukri: dropped %d postings without a preferred work location; %d remain before ranking.",
+                        summary.outside_preferred_locations, len(candidates))
+            if not candidates:
+                logger.warning("No eligible work location. Review the profile's preferred_locations before retrying.")
+                summary.quota_after = ledger.quota_used()
+                return summary
 
         ranked = ranking.rank(profile, candidates, client, settings, source="Naukri")
         summary.ranked = len(ranked)
@@ -1205,6 +1218,7 @@ def _summary_record(summary: RunSummary, settings: Settings) -> Dict[str, Any]:
         "already_applied": summary.already_applied,
         "held_back": summary.held_back,
         "own_company": summary.own_company,
+        "outside_preferred_locations": summary.outside_preferred_locations,
         "eligible": summary.eligible,
         "min_score": settings.min_score,
         "target": settings.target_applications,

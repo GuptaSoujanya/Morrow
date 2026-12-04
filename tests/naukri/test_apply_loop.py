@@ -59,6 +59,7 @@ def _scored(score, days, jid, company=None):
             url="https://www.naukri.com/job-listings-%s" % jid,
             title="Role %s" % jid,
             company=company or "Co %s" % jid,
+            location="Pune",
             posted_days_ago=days,
         ),
         score=score,
@@ -112,7 +113,26 @@ def fake_naukri(monkeypatch, tmp_path):
 
 def _run(tmp_path, settings):
     settings.db_path = str(tmp_path / "test.db")
-    return cli.run(settings, Profile(full_name="T"))
+    return cli.run(settings, Profile(full_name="T", preferred_locations=["Pune"]))
+
+
+@pytest.mark.parametrize('anywhere,expected', [(False, ['s1', 'r1']), (True, ['s1', 's2', 'r1', 'r2'])])
+def test_location_gate_precedes_ranking_and_application(fake_naukri, tmp_path, monkeypatch, anywhere, expected):
+    install, attempted = fake_naukri
+    queue = []
+    for jid, source, location in [('s1', 'search:AI', 'Pune or Mumbai'), ('s2', 'search:AI', 'Mumbai'),
+                                  ('r1', 'recommended:apply', 'Hybrid - Pune'), ('r2', 'recommended:apply', 'Remote')]:
+        scored = _scored(95, 1, jid)
+        scored.job.source, scored.job.location = source, location
+        queue.append(scored)
+    install(queue, {})
+    def rank_input(profile, candidates, *args, **kwargs):
+        assert [job.job_id for job in candidates] == expected
+        return [item for item in queue if item.job in candidates]
+    monkeypatch.setattr(ranking, 'rank', rank_input)
+    summary = _run(tmp_path, _settings(any_location=anywhere))
+    assert sorted(attempted) == sorted(expected)
+    assert summary.outside_preferred_locations == len(queue) - len(expected)
 
 
 def test_loop_draws_more_jobs_when_most_cannot_be_applied_to(fake_naukri, tmp_path):
