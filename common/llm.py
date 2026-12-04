@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import codex_cli
+from . import codex_cli, grok_cli
 from .stance import EMPLOYER_STANCE
 from .models import (
     Answer,
@@ -288,6 +288,44 @@ class CodexCLIClient(LLMClient):
         return reply
 
 
+class GrokCLIClient(LLMClient):
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.quota_exhausted = False
+
+    def available(self) -> bool:
+        return grok_cli.executable() is not None
+
+    def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
+        if self.quota_exhausted:
+            return None
+        request = f"{prompt}\n\nRequired JSON shape:\n{schema_hint}\nReply with one JSON object only."
+        try:
+            with grok_cli.invocation(request, model=self.settings.llm_model) as (cmd, cwd, env):
+                result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, encoding="utf-8", timeout=self.settings.llm_timeout_s)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            logger.warning("Grok Build did not complete (%s); check the isolated login and sandbox", type(error).__name__)
+            return None
+        if result.returncode:
+            if any(line.lower().startswith("error:") and (
+                    _OUT_OF_QUOTA.search(line) or re.search(r"\b(?:429|too many requests|quota exceeded)\b", line, re.I))
+                   for line in result.stderr.splitlines()):
+                self.quota_exhausted = True
+                logger.warning("Grok Build usage limit reached; skipping further calls on this client")
+            else:
+                logger.warning("Grok Build exited with code %d; check subscription login and sandbox", result.returncode)
+            return None
+        try:
+            reply = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            reply = None
+        if not isinstance(reply, dict):
+            logger.warning("Grok Build did not return a JSON object")
+            return None
+        return reply
+
+
 class AnthropicClient(LLMClient):
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or Settings()
@@ -362,6 +400,13 @@ class NullClient(LLMClient):
 
 def build_client(settings: Settings) -> LLMClient:
     if settings.llm_backend == LLMBackend.NONE:
+        return NullClient()
+
+    if settings.llm_backend == LLMBackend.GROK_CLI:
+        grok_client = GrokCLIClient(settings)
+        if grok_client.available():
+            return grok_client
+        logger.warning("Requested Grok Build CLI not found on PATH or in ~/.grok/bin")
         return NullClient()
 
     if settings.llm_backend == LLMBackend.CODEX_CLI:
@@ -1033,6 +1078,7 @@ def judge_answer(
 __all__ = [
     "AnthropicClient",
     "ClaudeCLIClient",
+    "GrokCLIClient",
     "KiroCLIClient",
     "LLMClient",
     "NullClient",
