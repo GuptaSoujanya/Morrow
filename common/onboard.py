@@ -362,9 +362,13 @@ class Onboarding:
         self._env("PLATFORMS", ",".join(platforms))
         backend = str(ask("llm_backend", "Model backend for answers and writing",
                           _default_backend(current.llm_backend),
-                          hint="claude-cli, codex-cli and kiro-cli use the CLI on your PATH; anthropic needs ANTHROPIC_API_KEY; "
+                          hint="claude-cli, codex-cli, grok-cli and kiro-cli use a local CLI; anthropic needs ANTHROPIC_API_KEY; "
                                "none answers only from your own words.")).strip()
+        if backend == 'grok':
+            backend = LLMBackend.GROK_CLI
         self._env("LLM_BACKEND", backend)
+        if backend == LLMBackend.GROK_CLI:
+            self._env("PIPELINE_AI_CLI", "grok")
         if backend == LLMBackend.ANTHROPIC and not os.getenv("ANTHROPIC_API_KEY"):
             key = ask("anthropic_api_key", "ANTHROPIC_API_KEY", "", secret=True)
             if key:
@@ -812,6 +816,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Set Morrow up for one person: the files under user/ and .env.")
     parser.add_argument("--resume", help="your resume (.pdf, .tex, .txt or .md); asked for when omitted")
     parser.add_argument("--answers", help="a JSON file of answers to the questions, keyed by field name")
+    parser.add_argument("--llm-backend", choices=(LLMBackend.CLAUDE_CLI, LLMBackend.CODEX_CLI,
+                        LLMBackend.KIRO_CLI, LLMBackend.GROK_CLI, LLMBackend.ANTHROPIC, LLMBackend.NONE),
+                        help="use this model backend instead of asking during setup")
     parser.add_argument("--yes", action="store_true", help="no prompts: the model's reading and the defaults stand")
     parser.add_argument("--user-dir", help="where the files go (default: MORROW_USER_DIR or user/)")
     parser.add_argument("--env", help="the .env to write (default: the repo's)")
@@ -827,6 +834,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not isinstance(answers, dict):
             print("--answers must be a JSON object", file=sys.stderr)
             return 2
+    if args.llm_backend:
+        answers['llm_backend'] = args.llm_backend
     run = Onboarding(
         user_dir=Path(args.user_dir) if args.user_dir else paths.user_dir(),
         env_path=Path(args.env) if args.env else None,
