@@ -6,6 +6,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from common import config
+from common.models import LLMBackend
 from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, configure_logging
 
 logger = logging.getLogger("diagnose")
@@ -14,6 +15,9 @@ logger = logging.getLogger("diagnose")
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="diagnose", description=__doc__)
     parser.add_argument("--env", default=None, help="Path to a .env file (default: ./.env)")
+    parser.add_argument("--llm-backend", choices=(LLMBackend.GROK_CLI, LLMBackend.KIRO_CLI, LLMBackend.CLAUDE_CLI,
+                                                 LLMBackend.CODEX_CLI, LLMBackend.ANTHROPIC, LLMBackend.NONE),
+                        help="Override LLM_BACKEND for this audit only")
     parser.add_argument("--days", type=int, default=45, help="How far back to read the mailbox (default 45)")
     parser.add_argument("--skip-mail", action="store_true", help="Do not read Gmail over IMAP")
     parser.add_argument("--skip-browser", action="store_true", help="Do not open any job board in the saved browser profiles")
@@ -76,7 +80,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     configure_logging(args.verbose)
     try:
-        settings = config.load_settings(args.env)
+        settings = config.load_settings(args.env, {"llm_backend": args.llm_backend} if args.llm_backend else {})
     except Exception as exc:
         logger.error("Could not load settings: %s", exc)
         return EXIT_CONFIG

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from common import config as naukri_config
 from common import persona as persona_module
-from common.models import Settings
+from common.models import LLMBackend, Settings
 
 #: Topics come from user/inputs/persona.yaml (written by the first run); LINKEDIN_TOPICS
 #: in .env overrides them. There is no built-in list: it would be one person's.
@@ -113,6 +113,8 @@ def load_settings(
     naukri = naukri_config.load_settings(env_path, {})
     repo_root = Path(__file__).resolve().parent.parent
     defaults = LinkedInSettings()
+    if naukri.llm_backend == LLMBackend.GROK_CLI:
+        defaults.writer = defaults.critic = defaults.research = defaults.image = "grok"
 
     topics = naukri_config._env_list("LINKEDIN_TOPICS", defaults.topics) or list(persona_module.load_persona().topics)
     feeds = naukri_config._env_list("LINKEDIN_FEEDS", [])
