@@ -1,4 +1,4 @@
-"""The day's study material in user/research/, written with the claude or kiro CLI.
+"""The day's study material in user/research/, written with the selected AI CLI.
 
 - learning/weeks/week-NN.md: the 90-day plan, one file per week. A week file that
   is missing (or short of days) is written by the CLI when that week comes up.
@@ -92,7 +92,9 @@ def ask_cli(cli: Optional[str] = None) -> Ask:
 
 def researchers(cli: Optional[str] = None) -> Dict[str, Ask]:
     """One ask per CLI in the team (claude and kiro by default); the first one also merges."""
-    names = ai_cli.team(cli) or ["claude"]  # no CLI at all: asking fails later with a clear error
+    # Build non-AI stages even without the binary. If an AI stage runs, ask()
+    # must report the missing selection rather than send its prompt to Claude.
+    names = ai_cli.team(cli) or [ai_cli.requested_cli(cli)]
     return {name: ask_cli(name) for name in names}
 
 

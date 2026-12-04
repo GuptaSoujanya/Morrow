@@ -175,7 +175,7 @@ def main(argv=None):
     parser.add_argument('--company', default='')
     parser.add_argument('--retry', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--cli', choices=('claude', 'kiro'))
+    parser.add_argument('--cli', choices=('claude', 'kiro', 'grok'))
     args = parser.parse_args(argv)
     if not 1 <= args.limit <= 50:
         parser.error('--limit must be between 1 and 50')

@@ -48,7 +48,8 @@ in .env. Runs that include bots inherit DRY_RUN from settings; --dry-run always
 previews, and previews never complete a checkpoint. Study-only runs keep saving
 their lessons and progress independently of the application setting.
 The briefing agents ask claude and kiro-cli together and merge their answers;
-the other writing stages use claude (--cli claude|kiro or PIPELINE_AI_CLI picks one).
+the other writing stages use the first available of those. Select one writing
+and research provider with --cli claude|kiro|grok or PIPELINE_AI_CLI.
 """
 
 import argparse
@@ -569,7 +570,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="run the selected stages again even when done today (use with --only)")
     parser.add_argument("--skip", action="append", default=[], metavar="STAGE", help="leave this stage or group out")
     parser.add_argument("--dry-run", action="store_true", help="pass --dry-run to the bots and record nothing")
-    parser.add_argument("--cli", choices=("both", "claude", "kiro"),
+    parser.add_argument("--cli", choices=("both", "claude", "kiro", "grok"),
                         help="AI CLI(s): both (default) has the briefing agents ask claude and kiro and merge")
     parser.add_argument("--done", action="store_true", help="with learn: mark today's study day finished")
     parser.add_argument("--agents", type=int, default=AGENTS_AT_ONCE, metavar="N",
@@ -616,6 +617,8 @@ def main(argv: Optional[List[str]] = None, today: Optional[date] = None) -> int:
         # profile updates, outreach, or resume-dependent generation.
         args.only = ['study']
     onboard_args = ["--env", args.env] if args.env else []
+    if args.cli and args.cli != "both":
+        onboard_args.extend(["--llm-backend", args.cli + "-cli"])
     if args.command == "onboard":
         from common import onboard
         return onboard.main(onboard_args)
