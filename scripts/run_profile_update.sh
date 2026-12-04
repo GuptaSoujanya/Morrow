@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 mkdir -p user/logs
 # launchd starts jobs with only /usr/bin:/bin:/usr/sbin:/sbin; add where claude,
 # tectonic and npx usually live so the scheduled run finds what a manual run does.
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH:$HOME/.grok/bin"
 # Spread the start over 0-10 minutes so the three daily updates do not land on
 # the exact slot minute. A value already in the environment wins.
 export MAX_START_DELAY_SECONDS="${MAX_START_DELAY_SECONDS:-600}"

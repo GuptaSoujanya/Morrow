@@ -1,6 +1,7 @@
 #!/bin/zsh
 # One command for the local beta. :A follows the installed command's symlink.
 set -eu
+export PATH="$PATH:$HOME/.grok/bin"
 morrow_root=${0:A:h:h}
 if [[ -x "$morrow_root/venv/bin/python" ]]; then
   morrow_python="$morrow_root/venv/bin/python"
