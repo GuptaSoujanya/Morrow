@@ -259,9 +259,20 @@ class LocalSetup:
         except (yaml.YAMLError, ValueError):
             raise SetupError(409, 'Your existing profile needs a correction. Open My profile & files before continuing.') from None
 
+    def _configured_provider(self):
+        backend = dotenv_values(self.path('.env'), interpolate=False).get('LLM_BACKEND') or ''
+        provider = backend.removesuffix('-cli')
+        return provider if provider in PROVIDERS else None
+
+    def _provider(self, manifest):
+        configured = self._configured_provider()
+        if configured and configured != manifest.get('provider_at_selection'):
+            return configured
+        return manifest.get('provider') or configured or 'claude'
+
     def _revision(self):
         manifest = self._manifest()
-        value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), manifest.get('provider'),
+        value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), self._provider(manifest),
                  manifest.get('profile_draft'), manifest.get('review_step')]
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -278,9 +289,7 @@ class LocalSetup:
             resume = data.get('resume')
             if resume and not self.path('user/resume/onboarding.pdf').is_file():
                 resume = None
-            existing_env = dotenv_values(self.path('.env'))
-            configured = (existing_env.get('LLM_BACKEND') or '').removesuffix('-cli')
-            provider = data.get('provider') or (configured if configured in PROVIDERS else 'claude')
+            provider = self._provider(data)
             return {'profile': profile, 'resume': resume, 'provider': provider,
                     'profile_draft': data.get('profile_draft', profile), 'extraction': extraction,
                     'review_step': data.get('review_step', 'profile'),
@@ -342,7 +351,7 @@ class LocalSetup:
                 self._write('user/inputs/backups/profile-before-setup.yaml', previous)
             self._write('user/inputs/profile.yaml', yaml.safe_dump(profile, sort_keys=False, allow_unicode=True))
             self._configure(profile, provider, bool(data.get('resume')))
-            data.update(provider=provider, complete=False, generation={'state': 'idle'},
+            data.update(provider=provider, provider_at_selection=provider, complete=False, generation={'state': 'idle'},
                         profile_draft=profile, profile_reviewed=True, review_step='preferences')
             self._save_manifest(data)
             return self.status()
@@ -405,7 +414,7 @@ class LocalSetup:
                 return self.status()
             self._check_change(body)
             data = self._manifest()
-            provider = _setup_provider(body.get('provider', data.get('provider', 'claude')))
+            provider = _setup_provider(body.get('provider', self._provider(data)))
             if self.closed:
                 raise SetupError(409, 'The dashboard is closing. Restart it to read your resume.')
             if not data.get('resume') or not self.path('user/resume/onboarding.pdf').is_file():
@@ -420,6 +429,7 @@ class LocalSetup:
 
     def _start_extraction(self, data, resume_text):
         job_id = uuid.uuid4().hex
+        data['provider_at_selection'] = self._configured_provider()
         data['extraction'] = {'state': 'running', 'id': job_id,
                               'message': 'Reading your resume and finding details for your profile…'}
         self._save_manifest(data)
@@ -486,7 +496,7 @@ class LocalSetup:
                 raise SetupError(400, 'Review your resume details and job preferences before preparing answers.')
             if not data.get('resume') or not self.path('user/resume/onboarding.pdf').is_file():
                 raise SetupError(400, 'Upload your resume before preparing answers.')
-            provider = _setup_provider(data.get('provider', 'claude'))
+            provider = _setup_provider(self._provider(data))
             if not _provider_installed(provider):
                 if provider == 'codex':
                     raise SetupError(400, 'Install the OpenAI Codex CLI, run codex login, then retry.')

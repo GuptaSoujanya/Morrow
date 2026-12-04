@@ -178,6 +178,29 @@ def test_grok_preparation_uses_same_install_check_as_status(setup, monkeypatch):
     assert finish(setup)['complete']
 
 
+@pytest.mark.parametrize('action', ['extract', 'prepare'])
+def test_retry_after_installer_provider_switch_uses_grok(setup, monkeypatch, action):
+    from common import grok_cli
+    from scripts.setup_defaults import configure
+
+    uploaded(setup)
+    configure(setup.root, 'grok')
+    monkeypatch.setattr(grok_cli, 'executable', lambda: '/fixture/grok')
+    providers = []
+
+    def ask(prompt, *, cli, **options):
+        providers.append(cli)
+        return '{"questions":[{"field":"phone","question":"Phone number?"}]}'
+
+    setup.ask = ask
+    if action == 'prepare':
+        assert finish(setup)['complete']
+    else:
+        setup.extract_resume({'revision': setup.status()['revision']})
+        setup.extraction_worker.join(5)
+    assert providers == ['grok']
+
+
 def test_busy_runner_and_symlinks_do_not_modify_inputs(setup, tmp_path):
     setup.runner = SimpleNamespace(running=True)
     with pytest.raises(local_setup.SetupError, match='Stop the active agents'):
