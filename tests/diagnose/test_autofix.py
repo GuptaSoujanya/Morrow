@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -117,16 +118,39 @@ def test_cli_order_follows_the_request_then_the_environment_then_the_default(mon
     installed = {"opencode": None, "claude": "/bin/claude", "kiro-cli": "/bin/kiro-cli"}
     which = installed.get
     monkeypatch.delenv("AUTOFIX_CLI", raising=False)
+    monkeypatch.delenv("PIPELINE_AI_CLI", raising=False)
     assert autofix.cli_order("auto", which) == ["claude", "kiro"]
     assert autofix.cli_order("kiro,claude", which) == ["kiro", "claude"]
     assert autofix.cli_order("opencode", which) == []
+    monkeypatch.setenv("PIPELINE_AI_CLI", "grok")
+    assert autofix.cli_order(None, which) == ["grok"]
+    monkeypatch.setenv("AUTOFIX_CLI", "auto")
+    assert autofix.cli_order("auto", which) == ["grok"]
     monkeypatch.setenv("AUTOFIX_CLI", "kiro")
     assert autofix.cli_order(None, which) == ["kiro"]
+    assert autofix.cli_order("grok", which) == ["grok"]
     assert autofix.command_for("claude", "do it", Path("/r"))[:3] == ["claude", "-p", "do it"]
     assert autofix.command_for("opencode", "do it", Path("/r"))[-1] == "do it" and "--auto" in autofix.command_for("opencode", "x", Path("/r"))
     assert autofix.command_for("kiro", "do it", Path("/r"))[0] == "kiro-cli"
     with pytest.raises(ValueError):
         autofix.command_for("codex", "x", Path("/r"))
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_grok_only_refuses_before_worktree_or_execution(tmp_path, monkeypatch, dry_run):
+    monkeypatch.setenv("AUTOFIX_CLI", "grok")
+    monkeypatch.setenv("HTTPS_PROXY", "private-proxy-marker")
+    candidates = autofix.cli_order("auto", which=lambda name: "/bin/" + name)
+    trail = Trail()
+    blocked = Mock(side_effect=AssertionError("unexpected subprocess"))
+    monkeypatch.setattr(subprocess, "Popen", blocked)
+    result = autofix.fix_code(Mock(spec=Path), "2026-11-11", CAUSES, {}, trail, clis=candidates, timeout_s=1,
+                              dry_run=dry_run, folder=tmp_path / "work", cli_runner=blocked, test_runner=blocked)
+    assert not trail.steps[-1].ok and "grok" in trail.steps[-1].verify.lower()
+    assert result["tasks"] and not result["kept"] and not result["attempts"] and not result["tests"]
+    assert "private-proxy-marker" not in json.dumps([result, trail.as_dicts()])
+    assert not (tmp_path / "work").exists()
+    blocked.assert_not_called()
 
 
 def _repo(tmp_path):
