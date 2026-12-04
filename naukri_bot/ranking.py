@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from common import llm
 from common.llm import LLMClient
 from common.models import JobPosting, Profile, ScoredJob, Settings, Verdict
+from .locations import matches_preferred_location
 
 
 # This module ranks for Naukri, the job boards and the startup bot alike, so its
@@ -262,8 +263,9 @@ def lexical_score(profile: Profile, job: JobPosting) -> Tuple[float, List[str]]:
     location_matches = [
         location
         for location in preferred_locations
-        if location.casefold() in location_casefold
-        or (_is_remote(location) and _is_remote(job.location))
+        if (matches_preferred_location(job.location, [location])
+            if job.source.startswith(("search:", "recommended:"))
+            else location.casefold() in location_casefold or (_is_remote(location) and _is_remote(job.location)))
     ]
     if not preferred_locations:
         reasons.append("no preferred locations supplied (neutral)")

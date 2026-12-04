@@ -57,6 +57,12 @@ def test_without_it_an_unlisted_city_still_loses_points():
     assert scores["Hyderabad"] < scores["Gurugram"]
 
 
+def test_eligible_naukri_alias_gets_the_same_location_score():
+    alias, preferred = _job("Gurgaon"), _job("Gurugram")
+    alias.source = preferred.source = "recommended:apply"
+    assert ranking.lexical_score(_profile(), alias)[0] == ranking.lexical_score(_profile(), preferred)[0]
+
+
 def test_turning_it_on_says_so(caplog):
     with caplog.at_level("INFO"):
         _ranked(_settings(any_location=True))
