@@ -38,15 +38,19 @@ def test_grok_uses_scoped_invocation_for_text_and_research(monkeypatch, tmp_path
     assert not active.is_set()
 
 
-@pytest.mark.parametrize(('diagnostic', 'error'), [('usage limit reached', ai_cli.QuotaError),
-                                                   ('sign-in required', ai_cli.AIError)])
-def test_grok_failure_does_not_disclose_diagnostics(monkeypatch, tmp_path, diagnostic, error, caplog):
+@pytest.mark.parametrize(('stdout', 'diagnostic', 'error'), [
+    ('', 'usage limit reached', ai_cli.QuotaError),
+    ('', 'request failed: HTTP 429', ai_cli.QuotaError),
+    ('usage limit reached', 'sign-in required', ai_cli.AIError),
+])
+def test_grok_failure_does_not_disclose_diagnostics(monkeypatch, tmp_path, stdout, diagnostic, error, caplog):
     monkeypatch.setattr(grok_cli, 'executable', lambda: '/fake/grok')
     monkeypatch.setattr(grok_cli, 'invocation', lambda *a, **k: nullcontext((['/fake/grok'], tmp_path, {})))
-    proc = Mock(returncode=1, communicate=Mock(return_value=('', f'SYNTHETIC-MARKER: {diagnostic}')))
+    proc = Mock(returncode=1, communicate=Mock(return_value=(stdout, f'SYNTHETIC-MARKER: {diagnostic}')))
     monkeypatch.setattr(ai_cli.subprocess, 'Popen', Mock(return_value=proc))
     with pytest.raises(error) as caught:
         ai_cli.ask('fixture', cli='grok')
     assert type(caught.value) is error
-    assert bool(llm.out_of_quota()) == (error is ai_cli.QuotaError)
+    assert ai_cli.grok_quota_exhausted.is_set() == (error is ai_cli.QuotaError)
+    assert not llm.out_of_quota()
     assert 'SYNTHETIC-MARKER' not in str(caught.value) + llm.out_of_quota() + caplog.text
