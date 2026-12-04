@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 
 from . import ai_cli, company_store as store
@@ -123,6 +124,21 @@ def validate(raw, company, fetch=fetch_page):
     return dict(fields=fields, identity=dict(source=identity['source'], evidence=_excerpt(page['text'], name_words[0])), notes=notes)
 
 
+def _claim_snapshot(db, item):
+    """Lease only the eligible catalog version we can restore on quota exhaustion."""
+    now = time.time()
+    until = now + 3600
+    with store.connect(db) as con:
+        claimed = con.execute('''INSERT INTO company_research(company_id,name,status,updated_at,lease_until,attempts)
+            VALUES(?,?,'researching',?,?,1) ON CONFLICT(company_id) DO UPDATE SET
+            status='researching', updated_at=excluded.updated_at, lease_until=excluded.lease_until,
+            attempts=company_research.attempts+1, error=''
+            WHERE company_research.attempts=? AND company_research.updated_at IS ? AND
+            (company_research.status=? OR (company_research.status='researching' AND company_research.lease_until<=?))''',
+            (item['company_id'], item['name'], now, until, item['attempts'], item['updated_at'], item['status'], now))
+        return until if claimed.rowcount else None
+
+
 def run(db, *, limit=10, company_id='', retry=False, cli=None, dry_run=False, ask=None, fetch=fetch_page):
     if not 1 <= limit <= 50:
         raise ValueError('Research batch size must be between 1 and 50.')
@@ -137,7 +153,10 @@ def run(db, *, limit=10, company_id='', retry=False, cli=None, dry_run=False, as
     for item in candidates[:limit]:
         if ai_cli.shutdown_event is not None and ai_cli.shutdown_event.is_set():
             break
-        if not store.claim(db, item, retry):
+        if ai_cli.requested_cli(cli) in ('grok', 'grok-cli') and ai_cli.grok_quota_exhausted.is_set():
+            raise ai_cli.QuotaError('Grok usage limit reached')
+        lease = _claim_snapshot(db, item)
+        if lease is None:
             continue
         logger.info('Company research: %s (%d linked jobs)', item['name'], item['job_count'])
         try:
@@ -152,6 +171,14 @@ def run(db, *, limit=10, company_id='', retry=False, cli=None, dry_run=False, as
             status = store.finish(db, item['company_id'], result)
             completed += 1
             logger.info('Company research: %s — %s, %d/%d fields sourced', item['name'], status, len(result['fields']), len(store.FIELDS))
+        except ai_cli.QuotaError:
+            # Undo this lease, not earlier attempts, evidence, or another worker's claim.
+            with store.connect(db) as con:
+                con.execute('''UPDATE company_research SET status=?, attempts=attempts-1,
+                    updated_at=?, error=?, lease_until=0 WHERE company_id=? AND status='researching'
+                    AND lease_until=?''', (item['status'], item['updated_at'], item['error'],
+                                            item['company_id'], lease))
+            raise
         except (ai_cli.AIError, ValueError, TypeError, OSError) as exc:
             # Do not persist CLI stderr: it can contain account details or tokens.
             message = ('The AI provider could not finish. Check its connection or usage allowance, then retry.'
@@ -168,7 +195,7 @@ def run(db, *, limit=10, company_id='', retry=False, cli=None, dry_run=False, as
 
 def main(argv=None):
     from .config import load_settings
-    from .run import configure_logging
+    from .run import EXIT_QUOTA, configure_logging
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env')
     parser.add_argument('--limit', type=int, default=10)
@@ -180,8 +207,12 @@ def main(argv=None):
     if not 1 <= args.limit <= 50:
         parser.error('--limit must be between 1 and 50')
     configure_logging(False)
-    result = run(load_settings(args.env).db_path, limit=args.limit, company_id=args.company,
-                 retry=args.retry, cli=args.cli, dry_run=args.dry_run)
+    try:
+        result = run(load_settings(args.env).db_path, limit=args.limit, company_id=args.company,
+                     retry=args.retry, cli=args.cli, dry_run=args.dry_run)
+    except ai_cli.QuotaError:
+        logger.warning('Provider quota reached; company research is deferred.')
+        return EXIT_QUOTA
     return 1 if result['failed'] else 0
 
 
