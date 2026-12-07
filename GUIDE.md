@@ -281,7 +281,7 @@ python3 -m naukri_bot [options]
 | `--answer-mode auto\|propose\|ask` | auto: submit grounded answers; propose: log what it would answer, then skip; ask: pause for a human |
 | `--llm-backend claude-cli\|codex-cli\|kiro-cli\|grok-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
 | `--early-access` | share interest on Naukri's Early Access roles before applying (saved recruiter searches; costs no apply quota) |
-| `--early-access-limit N` | Early Access roles per run (default 20) |
+| `--early-access-limit N` | Override `EARLY_ACCESS_LIMIT` (new interest shares per run; default 20) |
 | `--early-access-only` | share Early Access interest and stop; no search, no applications |
 
 ```
@@ -573,7 +573,7 @@ application, so none of the 50-a-day quota is spent. The page is a client-side r
 to the homepage unless reached through the homepage's **View all** link, so the bot clicks that link.
 Cards carry no job id; a role is keyed by a hash of its visible title, company, experience and location
 and remembered in the `early_access_shares` table so it is shared once. The bot shares up to
-`--early-access-limit` roles (20) with 1.5 to 4 second pauses and stops at the first anomaly: a button
+the configured number of roles (`EARLY_ACCESS_LIMIT`, default 20, or `--early-access-limit`) with 1.5 to 4 second pauses and stops at the first anomaly: a button
 that does not flip, or a redirect that is not Naukri's confirmation. `--dry-run` only counts.
 
 ### The application ledger

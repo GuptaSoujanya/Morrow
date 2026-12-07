@@ -327,6 +327,7 @@ class Settings:
     db_path: str = "user/db/naukri_bot.db"
 
     daily_quota: int = 50
+    early_access_limit: int = 20
     target_applications: int = 50
     max_candidates: int = 400
     llm_rank_top_n: int = 150

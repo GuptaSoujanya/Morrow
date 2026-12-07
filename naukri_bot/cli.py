@@ -166,11 +166,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--early-access-limit",
         type=int,
-        default=20,
+        default=None,
         metavar="N",
         help=(
             "Maximum Early Access roles to share interest on per run "
-            "(default: 20; the listing typically holds ~70)."
+            "(overrides EARLY_ACCESS_LIMIT; default: 20)."
         ),
     )
     parser.add_argument(
@@ -624,7 +624,7 @@ def run(
     settings: Settings,
     profile: Profile,
     early_access: bool = False,
-    early_access_limit: int = 20,
+    early_access_limit: Optional[int] = None,
     early_access_only: bool = False,
 ) -> RunSummary:
     """Execute one full morning run. Imports are local so that --help and
@@ -709,7 +709,7 @@ def run(
                 driver,
                 settings,
                 ledger,
-                limit=early_access_limit,
+                limit=settings.early_access_limit if early_access_limit is None else early_access_limit,
                 dry_run=settings.dry_run,
                 profile=profile,
             )
