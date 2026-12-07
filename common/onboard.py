@@ -363,12 +363,25 @@ class Onboarding:
         backend = str(ask("llm_backend", "Model backend for answers and writing",
                           _default_backend(current.llm_backend),
                           hint="claude-cli, codex-cli and kiro-cli use the CLI on your PATH; anthropic needs ANTHROPIC_API_KEY; "
+                               "openai is any OpenAI-compatible API: Ollama or LM Studio on this computer, or "
+                               "OpenAI, Groq, OpenRouter, Gemini with a key; "
                                "none answers only from your own words.")).strip()
         self._env("LLM_BACKEND", backend)
         if backend == LLMBackend.ANTHROPIC and not os.getenv("ANTHROPIC_API_KEY"):
             key = ask("anthropic_api_key", "ANTHROPIC_API_KEY", "", secret=True)
             if key:
                 self._env("ANTHROPIC_API_KEY", key)
+        if backend == LLMBackend.OPENAI:
+            self._env("LLM_BASE_URL", str(ask(
+                "llm_base_url", "The model server's address (LLM_BASE_URL)", current.llm_base_url,
+                hint="Ollama: http://localhost:11434/v1, LM Studio: http://localhost:1234/v1, "
+                     "Groq: https://api.groq.com/openai/v1, OpenRouter: https://openrouter.ai/api/v1; "
+                     "empty for OpenAI itself.")).strip())
+            self._env("LLM_MODEL", str(ask("llm_model", "Model name (LLM_MODEL)", current.llm_model,
+                                           hint="as the server names it, e.g. gemma4:12b-it-qat on Ollama")).strip())
+            key = ask("llm_api_key", "LLM_API_KEY (blank for Ollama or LM Studio, or to keep as is)", "", secret=True)
+            if key:
+                self._env("LLM_API_KEY", key)
 
     def _client(self) -> Any:
         from .llm import build_client

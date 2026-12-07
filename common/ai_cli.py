@@ -6,10 +6,15 @@ checks the text before writing any file, so a bad answer never lands on disk.
 
     PIPELINE_AI_CLI=both|claude|kiro   (default: both; the briefing agents then ask claude
                                         and kiro and merge the two answers, see team())
+
+A text-only ask (web=False: onboarding, practice papers) can also go to the
+OpenAI-compatible model of LLM_BACKEND=openai, when it is asked for by name or no CLI
+is installed. It gets no web tools, so web research still needs claude or kiro.
     PIPELINE_AI_TIMEOUT_S=1800    (seconds one answer may take; web research can be slow)
 """
 
 from contextlib import ExitStack
+from dataclasses import replace
 import logging
 import os
 import re
@@ -41,11 +46,17 @@ class QuotaError(AIError):
     """The CLI stopped because the model's session or usage limit was hit; wait, do not retry per job."""
 
 
-def chosen_cli(wanted: Optional[str] = None) -> str:
-    """The CLI to use: the one asked for, else claude, else kiro-cli."""
+def chosen_cli(wanted: Optional[str] = None, web: bool = True) -> str:
+    """The assistant to use: the one asked for, else claude, else kiro-cli.
+
+    With web=False the OpenAI-compatible model (LLM_BACKEND=openai) also counts: asked for
+    as "openai", or when neither CLI is installed.
+    """
     wanted = (wanted or os.getenv("PIPELINE_AI_CLI") or "").strip().lower()
     if wanted == "both":
         wanted = ""
+    if wanted == "openai":
+        return "openai" if not web and _api_configured() else ""
     if wanted in ("kiro", "kiro-cli"):
         return "kiro" if shutil.which("kiro-cli") else ""
     if wanted == "claude" or not wanted:
@@ -53,7 +64,13 @@ def chosen_cli(wanted: Optional[str] = None) -> str:
             return "claude"
         if not wanted and shutil.which("kiro-cli"):
             return "kiro"
+    if not wanted and not web and _api_configured():
+        return "openai"
     return ""
+
+
+def _api_configured() -> bool:
+    return os.getenv("LLM_BACKEND", "").strip().lower() == "openai" and bool(os.getenv("LLM_MODEL", "").strip())
 
 
 def team(wanted: Optional[str] = None) -> List[str]:
@@ -88,17 +105,28 @@ def command_for(cli: str, prompt: str, web: bool = True) -> List[str]:
     return command
 
 
-def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web: bool = True, cancel_event=None) -> str:
-    """The CLI's answer as plain text; AIError when there is no CLI or it failed."""
+def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web: bool = True, cancel_event=None,
+        settings=None) -> str:
+    """The assistant's answer as plain text; AIError when there is none or it failed.
+
+    settings names the OpenAI-compatible model when the caller read .env itself; otherwise
+    it is loaded from .env.
+    """
     if cancel_event is None:
         cancel_event = shutdown_event
     if cancel_event is not None and cancel_event.is_set():
         raise AIError('AI preparation was cancelled')
-    # Codex is an explicit text-only choice for onboarding, not a research agent.
-    chosen = 'codex' if cli == 'codex' and not web else chosen_cli(cli)
+    # Codex and the API model are explicit text-only choices, not research agents.
+    chosen = cli if cli in ('codex', 'openai') and not web else chosen_cli(cli, web=web)
     if not chosen:
-        raise AIError("neither claude nor kiro-cli is on PATH (or PIPELINE_AI_CLI names a missing one)")
+        if web:
+            raise AIError("this step searches the web, which needs Claude Code (claude) or Kiro CLI (kiro-cli) "
+                          "on PATH; the LLM_BACKEND=openai model has no web tools")
+        raise AIError("no AI assistant: install Claude Code or Kiro CLI, or set LLM_BACKEND=openai and LLM_MODEL "
+                      "(or PIPELINE_AI_CLI names a missing one)")
     logger.info("Asking %s (this can take a few minutes)...", chosen)
+    if chosen == 'openai':
+        return _ask_api(prompt, timeout_s, settings, cancel_event)
     with ExitStack() as resources:
         if chosen == 'codex':
             cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix='morrow-codex-'))
@@ -133,6 +161,27 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
             raise QuotaError("%s is out of quota: %s" % (chosen, tail))
         raise AIError("%s exited %d: %s" % (chosen, proc.returncode, tail))
     return out
+
+
+def _ask_api(prompt, timeout_s, settings, cancel_event) -> str:
+    from .config import load_settings
+    from .llm import LLMRequestError, OpenAICompatibleClient
+
+    settings = settings or load_settings()
+    # LLM_TIMEOUT_S is set for a slow local model; never wait less than that.
+    client = OpenAICompatibleClient(replace(settings, llm_timeout_s=max(timeout_s, settings.llm_timeout_s)))
+    if not client.available():
+        raise AIError("LLM_BACKEND=openai needs LLM_MODEL in .env")
+    try:
+        answer = client.complete_text(prompt)
+    except LLMRequestError as exc:
+        raise (QuotaError if exc.quota else AIError)("%s: %s" % (client.label, exc)) from None
+    # An HTTP request cannot be interrupted; a stop that came meanwhile still wins.
+    if cancel_event is not None and cancel_event.is_set():
+        raise AIError('AI preparation was cancelled')
+    if not answer:
+        raise AIError("%s returned an empty answer" % client.label)
+    return answer
 
 
 def _wait_for_answer(proc, chosen, timeout_s, cancel_event):

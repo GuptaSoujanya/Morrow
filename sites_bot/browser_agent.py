@@ -478,7 +478,8 @@ def run_agent(
         run.problem = "the browser exposes no DevTools address to attach to"
         return run
     if shutil.which("claude") is None:
-        run.problem = "the claude command is not on PATH"
+        run.problem = ("the claude command is not on PATH: the browser agent is Claude Code, whatever LLM_BACKEND "
+                       "says (BROWSER_AGENT=false stops these tries)")
         return run
     stage_files(workdir, files)
     secrets = None  # type: Optional[Path]

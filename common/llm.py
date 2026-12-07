@@ -1,5 +1,7 @@
 """Optional LLM integrations for ranking jobs and grounding answers."""
 
+import base64
+import http.client
 import json
 import logging
 import math
@@ -8,6 +10,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -128,6 +133,8 @@ class ClaudeCLIClient(LLMClient):
         tool_args: List[str] = []
         if image is not None:
             tool_args = ["--allowedTools=Read", "--add-dir=%s" % image.parent]
+        if self.settings.llm_model:
+            tool_args += ["--model", self.settings.llm_model]
         return ["claude", "-p"] + tool_args
 
     def available(self) -> bool:
@@ -295,6 +302,169 @@ class CodexCLIClient(LLMClient):
         return reply
 
 
+class LLMRequestError(RuntimeError):
+    """A chat request the server did not answer; quota is True when its usage limit stopped it."""
+
+    def __init__(self, message: str, status: Optional[int] = None, quota: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.quota = quota
+
+
+_THINKING = re.compile(r"<think>.*?</think>", re.S)
+
+
+class OpenAICompatibleClient(LLMClient):
+    """Any server speaking the OpenAI chat-completions API (LLM_BACKEND=openai).
+
+    Ollama and LM Studio on this computer need no key; OpenAI, Groq, OpenRouter, Gemini and
+    others take LLM_API_KEY. Standard library only, so it runs wherever Morrow does. Like the
+    Codex client it keeps its own stop: a provider that runs out never stops the Claude
+    browser agent. Nothing it logs contains the prompt.
+    """
+
+    label = "OpenAI-compatible API"
+    DEFAULT_BASE_URL = "https://api.openai.com/v1"
+    # A rate limit (429) or a server error (5xx) is asked again this many times, waiting
+    # what Retry-After says, at most MAX_WAIT_S; free tiers limit requests per minute.
+    RETRIES = 3
+    MAX_WAIT_S = 30.0
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.stopped = ""  # why this run asks the server nothing more, "" while it answers
+        self.vision = True  # False once the model has refused a screenshot
+
+    def available(self) -> bool:
+        if not self.settings.llm_model:
+            logger.warning("LLM_BACKEND=openai needs LLM_MODEL: the model name your server knows "
+                           "(for example gemma4:12b on Ollama)")
+            return False
+        return not self.stopped
+
+    def complete_text(self, prompt: str) -> str:
+        """The model's reply as text; LLMRequestError when there is none."""
+        return self._chat(prompt)
+
+    def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
+        return self._complete(prompt, schema_hint, None)
+
+    def complete_json_with_image(self, prompt: str, schema_hint: str, image: Path) -> Optional[Dict[str, Any]]:
+        """complete_json with the screenshot attached; page text only for a model without vision."""
+        return self._complete(prompt, schema_hint, Path(image) if self.vision else None)
+
+    def _complete(self, prompt: str, schema_hint: str, image: Optional[Path]) -> Optional[Dict[str, Any]]:
+        request = ("%s\n\nRequired JSON shape:\n%s\n\n"
+                   "Reply with ONE valid JSON object and nothing else.") % (prompt, schema_hint)
+        for attempt in range(2):
+            text = request + ("\nYour prior reply could not be parsed. Reply with JSON only." if attempt else "")
+            try:
+                output = self._look(text, image if self.vision else None)
+            except LLMRequestError as error:
+                logger.warning("%s: %s", self.label, error)
+                return None
+            parsed = _extract_json(output)
+            if parsed is not None:
+                return parsed
+            logger.warning("%s returned unparseable JSON (attempt %d); output=%r",
+                           self.label, attempt + 1, _snippet(output))
+        return None
+
+    def _look(self, text: str, image: Optional[Path]) -> str:
+        """text with the screenshot attached; text alone once the model has refused one."""
+        if image is None:
+            return self._chat(text)
+        kind = {".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}.get(image.suffix.lower(), "png")
+        picture = "data:image/%s;base64,%s" % (kind, base64.b64encode(image.read_bytes()).decode("ascii"))
+        try:
+            return self._chat([{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": picture}}])
+        except LLMRequestError as error:
+            if error.status != 400:
+                raise
+        logger.warning("%s: %s did not take a screenshot; sending the page text only", self.label, self.settings.llm_model)
+        self.vision = False
+        return self._chat(text)
+
+    def _stop(self, message: str, status: Optional[int] = None, quota: bool = False) -> LLMRequestError:
+        self.stopped = message
+        logger.warning("%s: %s. The rest of this run does not ask it again.", self.label, message)
+        return LLMRequestError(message, status, quota)
+
+    def _chat(self, content: Any) -> str:
+        if self.stopped:
+            raise LLMRequestError(self.stopped)
+        url = (self.settings.llm_base_url or self.DEFAULT_BASE_URL).rstrip("/") + "/chat/completions"
+        body = json.dumps({"model": self.settings.llm_model,
+                           "messages": [{"role": "user", "content": content}]}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "Morrow"}
+        if self.settings.llm_api_key:
+            headers["Authorization"] = "Bearer " + self.settings.llm_api_key
+        slow = "no answer within %ds; raise LLM_TIMEOUT_S for a slower model" % self.settings.llm_timeout_s
+        attempt = 0
+        while True:
+            request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=self.settings.llm_timeout_s) as response:
+                    return _reply_text(json.loads(response.read().decode("utf-8")))
+            except urllib.error.HTTPError as error:
+                status, detail = error.code, _error_detail(error)
+                if status in (401, 403):
+                    raise self._stop("the server refused the key (HTTP %d: %s); check LLM_API_KEY" % (status, detail), status)
+                if status == 404:
+                    raise self._stop("HTTP 404 (%s); check LLM_BASE_URL and LLM_MODEL" % detail, status)
+                if status != 429 and status < 500:
+                    raise LLMRequestError("HTTP %d: %s" % (status, detail), status) from None
+                if attempt == self.RETRIES:
+                    if status == 429:
+                        raise self._stop("rate limit or usage limit reached (%s)" % detail, status, quota=True)
+                    raise LLMRequestError("HTTP %d: %s" % (status, detail), status) from None
+                wait = _retry_after(error.headers.get("Retry-After"), 2.0 ** attempt)
+            except TimeoutError:
+                raise LLMRequestError(slow) from None
+            except ValueError as error:
+                raise LLMRequestError("the reply was not chat-completions JSON (%s)" % type(error).__name__) from None
+            except (OSError, http.client.HTTPException) as error:  # URLError included: refused, reset, cut short
+                reason = getattr(error, "reason", error)
+                if isinstance(reason, TimeoutError):
+                    raise LLMRequestError(slow) from None
+                if attempt == self.RETRIES:
+                    raise self._stop("cannot reach %s (%s); is the server running?" % (url, reason))
+                wait = 2.0 ** attempt
+            time.sleep(min(wait, self.MAX_WAIT_S))
+            attempt += 1
+
+
+def _reply_text(reply: Any) -> str:
+    try:
+        content = reply["choices"][0]["message"].get("content") or ""
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise LLMRequestError("the reply had no message") from None
+    if isinstance(content, list):  # some servers answer in parts
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    # A reasoning model may write its thinking into the answer.
+    return _THINKING.sub("", str(content)).strip()
+
+
+def _error_detail(error: urllib.error.HTTPError) -> str:
+    try:
+        raw = error.read().decode("utf-8", errors="replace")
+    except OSError:
+        return error.reason or "no detail"
+    try:
+        found = json.loads(raw).get("error")
+        raw = found.get("message", raw) if isinstance(found, dict) else str(found or raw)
+    except (ValueError, AttributeError):
+        pass
+    return _snippet(raw, 200) or "no detail"
+
+
+def _retry_after(value: Optional[str], default: float) -> float:
+    try:
+        return max(0.0, float(value)) if value is not None else default
+    except ValueError:  # an HTTP date
+        return default
+
+
 class AnthropicClient(LLMClient):
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or Settings()
@@ -376,6 +546,12 @@ def build_client(settings: Settings) -> LLMClient:
         if codex_client.available():
             return codex_client
         logger.warning("Requested Codex CLI backend is unavailable; install `codex` on PATH")
+        return NullClient()
+
+    if settings.llm_backend == LLMBackend.OPENAI:
+        openai_client = OpenAICompatibleClient(settings)
+        if openai_client.available():
+            return openai_client
         return NullClient()
 
     if settings.llm_backend == LLMBackend.ANTHROPIC:

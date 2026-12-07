@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 #: The keys onboarding writes to .env; write_env_value also exports them, so each test unsets them first.
 ENV_KEYS = ("NAUKRI_EMAIL", "NAUKRI_PASSWORD", "PLATFORMS", "LLM_BACKEND", "ANTHROPIC_API_KEY", "PROFILE_PATH",
+            "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY",
             "RESUME_PATH", "TAILOR_RESUME", "LINKEDIN_TOPICS", "MORROW_USER_DIR", "MORROW_DATABASE_DIR")
 
 RESUME_TXT = """Asha Rao
@@ -254,3 +255,11 @@ def test_latex_that_runs_programs_or_reads_files_is_refused(home, caplog, line):
     assert not (home / "user" / "resume" / "base.tex").exists()
     assert _env(home)["TAILOR_RESUME"] == "false"
     assert "which a resume never needs" in caplog.text
+
+
+def test_another_model_is_named_with_its_server_and_a_blank_key_stays_blank(home):
+    _run(home, answers={"llm_backend": "openai", "llm_base_url": "http://localhost:11434/v1",
+                        "llm_model": "gemma4:12b-it-qat", "llm_api_key": ""})
+    settings = load_settings(str(home / ".env"))
+    assert settings.llm_backend == "openai" and settings.llm_model == "gemma4:12b-it-qat"
+    assert settings.llm_base_url == "http://localhost:11434/v1" and settings.llm_api_key == ""

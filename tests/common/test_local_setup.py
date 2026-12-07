@@ -1,6 +1,7 @@
 import base64
 import json
 from pathlib import Path
+import shutil
 import sys
 import threading
 from types import SimpleNamespace
@@ -173,3 +174,31 @@ def test_unreadable_pdf_preserves_previous_resume(setup):
     with pytest.raises(local_setup.SetupError):
         setup.upload_resume({'revision': setup.status()['revision'], 'filename': 'bad.pdf', 'content_base64': base64.b64encode(b'not pdf').decode()})
     assert setup.path('user/resume/onboarding.pdf').read_bytes() == before
+
+
+def test_another_model_needs_no_cli_and_is_read_from_env_as_it_is_now(setup, monkeypatch):
+    real_which = shutil.which
+    monkeypatch.setattr(local_setup.shutil, 'which', lambda binary: None if binary in ('claude', 'kiro-cli', 'codex') else real_which(binary))
+    asked = []
+    setup.ask = lambda prompt, **kw: asked.append(kw) or json.dumps({'questions': [{'field': 'full_name', 'question': 'Your full name?'}]})
+    setup.path('.env').write_text('LLM_BACKEND=claude-cli\nPIPELINE_AI_CLI=claude\n')
+    setup.save({'revision': setup.status()['revision'], 'profile': PROFILE, 'provider': 'openai'})
+    env = dotenv_values(setup.path('.env'))
+    # Research keeps any installed CLI; without Claude Code the browser agent stays off.
+    assert env['LLM_BACKEND'] == 'openai' and env['PIPELINE_AI_CLI'] == 'both' and env['BROWSER_AGENT'] == 'false'
+    uploaded(setup)
+    assert not setup.status()['providers']['openai']
+    with pytest.raises(local_setup.SetupError, match='LLM_MODEL'):
+        setup.start({'revision': setup.status()['revision']})
+    # Edited after the dashboard started: the file is read again, not the dashboard's environment.
+    with setup.path('.env').open('a') as stream:
+        stream.write("LLM_MODEL='gemma4:12b-it-qat'\nLLM_BASE_URL=http://localhost:11434/v1\n")
+    status = setup.status()
+    assert status['providers']['openai'] and status['api_model'] == {'model': 'gemma4:12b-it-qat', 'base_url': 'http://localhost:11434/v1'}
+    assert finish(setup)['complete']
+    assert asked[-1]['cli'] == 'openai' and asked[-1]['settings'].llm_model == 'gemma4:12b-it-qat'
+    assert asked[-1]['settings'].llm_base_url == 'http://localhost:11434/v1'
+    # Back to Claude Code later: the Ollama model name must not reach the claude command.
+    setup.save({'revision': setup.status()['revision'], 'profile': PROFILE, 'provider': 'claude'})
+    env = dotenv_values(setup.path('.env'))
+    assert env['LLM_BACKEND'] == 'claude-cli' and 'LLM_MODEL' not in env

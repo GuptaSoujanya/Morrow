@@ -107,7 +107,10 @@ def test_a_detached_program_leaves_the_group_that_started_it():
 @pytest.mark.skipif(os_compat.WINDOWS and not __import__("ctypes").windll.kernel32.GetConsoleWindow(),
                     reason="Ctrl+Break needs a console")
 def test_interrupting_a_group_raises_keyboard_interrupt_even_mid_sleep():
-    process = _group("import common\nprint('ready', flush=True)\n"
+    # A shell starts a background job with SIGINT ignored, and Python then installs no handler;
+    # put the default back so the test does not depend on how pytest was started.
+    process = _group("import common, signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                     "print('ready', flush=True)\n"
                      "try:\n    time.sleep(120)\nexcept KeyboardInterrupt:\n    print('interrupted', flush=True)\n"
                      "grandchild.kill()\n")
     os_compat.killpg(process, signal.SIGINT)

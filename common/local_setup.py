@@ -25,13 +25,15 @@ from dotenv import dotenv_values
 
 from . import ai_cli, answer_learning, os_compat
 from .answers import AnswerBook, _profile_fingerprint, parse_answers
-from .llm import _extract_json
+from .llm import OpenAICompatibleClient, _extract_json
 from .models import Settings
 from .profile import ProfileError, _dates_as_text, extract_pdf_text, load_profile
 from .shared_files import atomic_write_text, locked_file
 
 MAX_RESUME_BYTES = 5 * 1024 * 1024
 PROVIDER_BINARIES = {'claude': 'claude', 'kiro': 'kiro-cli', 'codex': 'codex'}
+# The LLM_BACKEND each choice sets; openai is any OpenAI-compatible model (Ollama, OpenAI, Groq, ...).
+BACKENDS = {'claude': 'claude-cli', 'kiro': 'kiro-cli', 'codex': 'codex-cli', 'openai': 'openai'}
 TEXT_FIELDS = {'full_name', 'email', 'phone', 'current_location', 'highest_qualification', 'work_authorization'}
 LIST_FIELDS = {'titles', 'skills', 'preferred_locations'}
 NUMBER_FIELDS = {'total_experience_years': 80, 'notice_period_days': 730, 'current_ctc_lpa': 10000, 'expected_ctc_lpa': 10000}
@@ -78,9 +80,16 @@ class SetupError(ValueError):
 
 
 def _setup_provider(value):
-    if not isinstance(value, str) or value not in PROVIDER_BINARIES:
-        raise SetupError(400, 'Choose Claude, Kiro, or Codex.')
+    if not isinstance(value, str) or value not in BACKENDS:
+        raise SetupError(400, 'Choose Claude, Kiro, Codex, or an OpenAI-compatible model.')
     return value
+
+
+def _failed(provider):
+    """Who could not finish, and what to check."""
+    if provider == 'openai':
+        return 'your AI model', 'Check LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in My profile & files, and that the server is running'
+    return provider.title(), 'Check your AI sign-in and available usage'
 
 
 def _text(value, label, limit=3000):
@@ -255,6 +264,19 @@ class LocalSetup:
         except (yaml.YAMLError, ValueError):
             raise SetupError(409, 'Your existing profile needs a correction. Open My profile & files before continuing.') from None
 
+    def _api_settings(self, values=None):
+        """The LLM_BACKEND=openai model as .env names it now: the dashboard's own environment
+        keeps the values it started with."""
+        values = dotenv_values(self.path('.env')) if values is None else values
+
+        def pick(key):
+            return values.get(key) or os.getenv(key, '')
+
+        timeout = pick('LLM_TIMEOUT_S')
+        return Settings(llm_backend='openai', llm_base_url=pick('LLM_BASE_URL'), llm_model=pick('LLM_MODEL'),
+                        llm_api_key=pick('LLM_API_KEY'),
+                        llm_timeout_s=int(timeout) if timeout.isdigit() else Settings.llm_timeout_s)
+
     def _revision(self):
         manifest = self._manifest()
         value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), manifest.get('provider'),
@@ -275,15 +297,19 @@ class LocalSetup:
             if resume and not self.path('user/resume/onboarding.pdf').is_file():
                 resume = None
             existing_env = dotenv_values(self.path('.env'))
-            configured = (existing_env.get('LLM_BACKEND') or '').removesuffix('-cli')
-            provider = data.get('provider') or (configured if configured in PROVIDER_BINARIES else 'claude')
+            configured = existing_env.get('LLM_BACKEND') or ''
+            provider = data.get('provider') or next((name for name, backend in BACKENDS.items() if backend == configured), 'claude')
+            model = self._api_settings(existing_env)
             return {'profile': profile, 'resume': resume, 'provider': provider,
                     'profile_draft': data.get('profile_draft', profile), 'extraction': extraction,
                     'review_step': data.get('review_step', 'profile'),
                     'revision': self._revision(), 'generation': job,
                     'complete': bool(data.get('complete') and self.path('user/inputs/answers.txt').is_file()),
                     'needs_setup': not profile or bool(data and not data.get('complete')),
-                    'providers': {name: bool(shutil.which(binary)) for name, binary in PROVIDER_BINARIES.items()},
+                    'providers': {**{name: bool(shutil.which(binary)) for name, binary in PROVIDER_BINARIES.items()},
+                                  'openai': bool(model.llm_model)},
+                    'api_model': {'model': model.llm_model,
+                                  'base_url': model.llm_base_url or OpenAICompatibleClient.DEFAULT_BASE_URL},
                     'pdf_reader': bool(shutil.which('pdftotext')), 'storage_path': str(self.root / 'user'),
                     'answers_path': 'user/inputs/answers.txt'}
 
@@ -303,18 +329,27 @@ class LocalSetup:
                    'KEYWORDS': ', '.join(profile.get('titles', [])),
                    'LOCATION': ', '.join(profile.get('preferred_locations', [])),
                    'SEARCH_EXPERIENCE_YEARS': str(int(profile.get('total_experience_years', 0))),
-                   'LLM_BACKEND': provider + '-cli'}
-        if provider != 'codex':
+                   'LLM_BACKEND': BACKENDS[provider]}
+        if provider in ('claude', 'kiro'):
             updates['PIPELINE_AI_CLI'] = provider
+        elif provider == 'openai':
+            # Web research keeps any installed CLI; AI practice falls back to the model.
+            updates['PIPELINE_AI_CLI'] = 'both'
+        # The browser agent is Claude Code; without it every stuck application would end on the agent.
+        defaults = dict(VOLUME_DEFAULTS, BROWSER_AGENT='true' if provider == 'claude' or shutil.which('claude') else 'false')
         if resume:
             updates['RESUME_PATH'] = 'user/resume/onboarding.pdf'
         with locked_file(self.path('.env')):
             original = self._read('.env')
-            lines = [line for line in original.splitlines() if not re.match(r'^\s*(?:export\s+)?(' + '|'.join(updates) + r')\s*=', line)]
+            replaced = list(updates)
+            if BACKENDS[provider] != 'openai' and dotenv_values(self.path('.env')).get('LLM_BACKEND') == 'openai':
+                # LLM_MODEL named the other server's model; the CLI chosen now would be started with it.
+                replaced.append('LLM_MODEL')
+            lines = [line for line in original.splitlines() if not re.match(r'^\s*(?:export\s+)?(' + '|'.join(replaced) + r')\s*=', line)]
             if not original:
                 lines = ['# Local Morrow settings. Never commit this file.', 'DRY_RUN=true', 'ANSWER_MODE=auto']
             present = {line.split('=', 1)[0].strip().removeprefix('export ').strip() for line in lines if '=' in line}
-            lines.extend(key + '=' + value for key, value in VOLUME_DEFAULTS.items() if key not in present)
+            lines.extend(key + '=' + value for key, value in defaults.items() if key not in present)
             # Single-quoted dotenv values do not expand $VARIABLE or execute shell text.
             lines.extend(key + "='" + str(value).replace('\\', '\\\\').replace("'", "\\'") + "'" for key, value in updates.items())
             self._write('.env', '\n'.join(lines) + '\n')
@@ -443,7 +478,8 @@ class LocalSetup:
                       'Suggest work_mode_preference only if explicitly stated. Skills must use spellings found in the resume. '
                       'Salary fields are LPA (lakh INR/year); omit other currencies. Maximum 50 fields. '
                       'Allowed keys and value types: ' + json.dumps(schema) + '\nRESUME:\n' + resume_text[:60000])
-            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event)
+            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event,
+                              settings=self._api_settings() if provider == 'openai' else None)
             profile, sources = resume_profile(output, resume_text)
             fallback = resume_basics(resume_text)
             profile = {**fallback, **profile, 'extra_facts': {**fallback.get('extra_facts', {}), **profile.get('extra_facts', {})}}
@@ -458,7 +494,8 @@ class LocalSetup:
             with self.lock:
                 data = self._manifest()
                 data['extraction'] = {'state': 'error', 'id': job_id,
-                                     'message': f'Your resume is saved, but {provider.title()} could not finish reading it. Check your AI sign-in and usage, then try again, or review the details already found.'}
+                                     'message': 'Your resume is saved, but %s could not finish reading it. %s, then try again, '
+                                                'or review the details already found.' % _failed(provider)}
                 self._save_manifest(data)
 
     def runtime_environment(self):
@@ -483,7 +520,11 @@ class LocalSetup:
             if not data.get('resume') or not self.path('user/resume/onboarding.pdf').is_file():
                 raise SetupError(400, 'Upload your resume before preparing answers.')
             provider = _setup_provider(data.get('provider', 'claude'))
-            if not shutil.which(PROVIDER_BINARIES[provider]):
+            if provider == 'openai':
+                if not self._api_settings().llm_model:
+                    raise SetupError(400, 'Set LLM_MODEL, and LLM_BASE_URL and LLM_API_KEY if your model needs them, '
+                                          'in My profile & files, then retry.')
+            elif not shutil.which(PROVIDER_BINARIES[provider]):
                 if provider == 'codex':
                     raise SetupError(400, 'Install the OpenAI Codex CLI, run codex login, then retry.')
                 raise SetupError(400, f'{provider.title()} is not installed. Run bash setup.sh --provider {provider}, then retry.')
@@ -506,7 +547,8 @@ class LocalSetup:
                       'Return ONLY JSON: {"questions":[{"field":"one of the supplied fact keys","question":"a screening question answered exactly by that field"}]}. '
                       'Include every fact at least once. Do not combine fields, infer facts, or claim skill-specific years from total experience. '
                       'No salary conversions. No tools. No answers or commentary. Maximum 50 questions.\nFACTS:\n' + json.dumps(facts) + '\nRESUME:\n' + loaded.resume_text[:24000])
-            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event)
+            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event,
+                              settings=self._api_settings() if provider == 'openai' else None)
             parsed = _extract_json(output)
             rows = parsed.get('questions') if parsed else None
             if not isinstance(rows, list) or not 1 <= len(rows) <= 50:
@@ -559,7 +601,7 @@ class LocalSetup:
             with self.lock:
                 data = self._manifest()
                 data.update(complete=False, generation={'state': 'error', 'id': job_id,
-                            'message': f'Your details are saved, but {provider.title()} could not prepare valid answers. Check your AI sign-in and available usage, then try again.'})
+                            'message': 'Your details are saved, but %s could not prepare valid answers. %s, then try again.' % _failed(provider)})
                 self._save_manifest(data)
 
     def close(self):

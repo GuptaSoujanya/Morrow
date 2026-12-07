@@ -123,6 +123,7 @@ ACTIONS: Dict[str, Callable[[Dict[str, Any], bool], Command]] = {
     "google": lambda o, save: state.py("Sign in to Google", "scripts/google_login.py"),
     "install": lambda o, save: state.py("Install requirements", "-m", "pip", "install", "-r", "requirements.txt"),
     "tests": lambda o, save: state.py("Run the tests", "-m", "pytest", "-q"),
+    "model_check": lambda o, save: state.py("Check the AI model", "-m", "common.model_check"),
 }
 
 

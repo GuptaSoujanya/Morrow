@@ -153,6 +153,8 @@ def load_settings(
         "dry_run": _env_bool("DRY_RUN", defaults.dry_run, invalid=True),
         "llm_backend": os.getenv("LLM_BACKEND", defaults.llm_backend),
         "llm_model": os.getenv("LLM_MODEL", defaults.llm_model),
+        "llm_base_url": os.getenv("LLM_BASE_URL", defaults.llm_base_url),
+        "llm_api_key": os.getenv("LLM_API_KEY", defaults.llm_api_key),
         "llm_timeout_s": _env_int("LLM_TIMEOUT_S", defaults.llm_timeout_s),
         "answer_mode": os.getenv("ANSWER_MODE", defaults.answer_mode),
         "judge_answers": _env_bool("JUDGE_ANSWERS", defaults.judge_answers),

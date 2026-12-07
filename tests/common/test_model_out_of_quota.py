@@ -59,7 +59,7 @@ def test_the_pipeline_cli_raises_a_quota_error_for_a_spent_window(monkeypatch):
             return "", SESSION_LIMIT
 
     monkeypatch.setattr(ai_cli.subprocess, "Popen", Spent)
-    monkeypatch.setattr(ai_cli, "chosen_cli", lambda wanted=None: "claude")
+    monkeypatch.setattr(ai_cli, "chosen_cli", lambda wanted=None, **kw: "claude")
     monkeypatch.setattr(ai_cli, "shutdown_event", None)
     llm.allow_quota_again()
     with pytest.raises(ai_cli.QuotaError):

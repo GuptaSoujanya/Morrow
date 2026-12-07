@@ -289,6 +289,8 @@ class LLMBackend:
     CODEX_CLI = "codex-cli"
     KIRO_CLI = "kiro-cli"
     ANTHROPIC = "anthropic"
+    # Any OpenAI-compatible chat API: Ollama or LM Studio here, or OpenAI, Groq, OpenRouter, Gemini.
+    OPENAI = "openai"
     NONE = "none"
 
 
@@ -436,6 +438,10 @@ class Settings:
 
     llm_backend: str = LLMBackend.CLAUDE_CLI
     llm_model: str = ""
+    # LLM_BACKEND=openai: the server's address (empty: api.openai.com) and its key
+    # (empty for a server on this computer such as Ollama).
+    llm_base_url: str = ""
+    llm_api_key: str = ""
     llm_timeout_s: int = 90
     answer_mode: str = AnswerMode.AUTO
     # A question no fact answers gets a second, judged pass in auto mode: 0 years
