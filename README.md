@@ -4,7 +4,7 @@
 
 ### Your career workspace that studies with you, tailors your resume and applies for you, all on your own computer
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-7C5CFF?style=for-the-badge&logo=github)](https://github.com/GuptaSoujanya/Morrow/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-7C5CFF?style=for-the-badge&logo=github)](https://github.com/GuptaSoujanya/Morrow/releases/tag/v1.2.0)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-111?style=for-the-badge)](#-quick-start)
 [![Tests](https://img.shields.io/badge/Tests-1702%20passing-39D353?style=for-the-badge&logo=pytest&logoColor=white)](#-verify-it-works)
@@ -87,7 +87,7 @@ That's it. `setup.sh` does the following, in order:
 
 | Flag | Effect |
 |---|---|
-| `--provider claude\|kiro` | choose the AI CLI without being asked |
+| `--provider claude\|kiro\|openai` | choose the AI assistant without being asked; `openai` is a [free model](FREE_MODEL.md) for people without a Claude or Kiro subscription |
 | `--skip-login` | skip the AI CLI sign-in step |
 | `--no-start` | install everything, but don't start the dashboard |
 | `--no-open` | start the dashboard, but don't open the browser |
@@ -141,6 +141,18 @@ schedules use Task Scheduler. What stays macOS/Linux only:
 
 Windows support is new in v1.1.0 and has been tested with Windows simulated, not yet end to end on a
 Windows PC. If something fails, please open an issue with the output of `morrow logs`.
+
+### No Claude subscription? Use a free model
+
+Claude Code is Morrow's default and gives the best results. If you have neither Claude Code nor Kiro
+CLI, Morrow can run on a free model instead: one on your own computer with [Ollama](https://ollama.com),
+where nothing leaves your machine, or a free hosted plan such as Groq. **[FREE_MODEL.md](FREE_MODEL.md)**
+walks through it step by step: which model fits your computer, the settings, a check that the model
+can handle Morrow's requests, and a safe first run.
+
+On a free model Morrow ranks jobs, answers screening questions, tailors your resume and reads it during
+onboarding. The browser agent, which finishes applications the form filler cannot, and the features that
+search the web (briefings, company research, course lessons) still need Claude Code or Kiro CLI.
 
 ### Day to day
 
@@ -397,7 +409,7 @@ Each site runs in its own process with its own Chrome profile. You can also run 
 | **macOS, Linux or Windows 10/11** (x86-64 or ARM) | the schedules use launchd on macOS, systemd user timers on Linux, Task Scheduler on Windows |
 | **Python 3.11+**, **Node 22.19+** | the bots and the dashboard |
 | **Google Chrome** | every bot drives a real browser |
-| **Claude Code** or **Kiro CLI**, signed in | ranking, answers, briefings, writing (no API key needed) |
+| **Claude Code** (the default) or **Kiro CLI**, signed in; without either, a [free model](FREE_MODEL.md) | ranking, answers, briefings, writing (no API key needed with the CLIs) |
 | **tectonic** *(optional)* | compiling and tailoring a LaTeX resume |
 | **Docker** *(optional)* | one container per site |
 

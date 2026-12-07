@@ -80,7 +80,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | **zsh** (macOS, Linux) | the `morrow` launcher; Windows uses `scripts\morrow.cmd` |
 | **Google Chrome** | all bots (ChromeDriver is fetched by `webdriver-manager`; Edge also works) |
 | **Node 22.19+** | the dashboard (`npm start`) and the browser agent (`npx @playwright/mcp`) |
-| **`claude` CLI** signed in | the default LLM backend (no API key needed); briefings, profile agent, browser agent, LinkedIn writer. `kiro-cli` is optional and used alongside it. |
+| **`claude` CLI** signed in | the default LLM backend (no API key needed); briefings, profile agent, browser agent, LinkedIn writer. `kiro-cli` is optional and used alongside it. Without either, `LLM_BACKEND=openai` runs the rest on a free model ([FREE_MODEL.md](FREE_MODEL.md)). |
 | **GitHub CLI (`gh`)** signed in | `scripts/setup_user.sh` creates your private data repo |
 | **tectonic** (`brew install tectonic`) | compiling the LaTeX resume (`pdflatex` or `xelatex` also work) |
 | **Docker Desktop** | optional: one container per site, and the accounts mode API |
@@ -462,6 +462,18 @@ Job scoring, screening answers, profile text and tailoring use an LLM. By defaul
 `LLM_BACKEND=anthropic` (with `ANTHROPIC_API_KEY`) the SDK, and `LLM_BACKEND=none` runs on lexical
 scoring alone, in which case any screening question not already in the answer cache makes the bot skip
 that job.
+
+**Without Claude Code:** `LLM_BACKEND=openai` sends the same requests to any OpenAI-compatible chat API
+at `LLM_BASE_URL` (empty: OpenAI itself) with model `LLM_MODEL` and key `LLM_API_KEY` (empty for Ollama
+or LM Studio on this computer). Onboarding and the dashboard's AI practice papers use it too; practice
+falls back to it when neither CLI is installed. A screenshot goes with each page-brain
+request; a model that refuses images gets the page text from then on. A rate limit (HTTP 429) or a
+server error is asked again up to three times, waiting what `Retry-After` says (at most 30 seconds). A
+limit that persists, a refused key, a 404 or an unreachable server stops this backend for the rest of the
+run, and never stops the Claude browser agent. The browser agent and web research still need Claude
+Code or Kiro. [FREE_MODEL.md](FREE_MODEL.md) is the step-by-step setup for people without a Claude or Kiro
+subscription, and `python3 -m common.model_check` (Preferences > Connections & maintenance > **Check AI model** in the dashboard) checks
+that the configured model answers, including one request as long as a job-ranking call.
 
 **Use a ChatGPT subscription for scoring and screening answers:** install the
 [OpenAI Codex CLI](https://developers.openai.com/codex/cli/), run `codex login`, and choose
@@ -1359,6 +1371,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `COLD_EMAIL_FROM`, `GMAIL_APP_PASSWORD` | Gmail drafts for cold emails |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | failure alerts and LinkedIn drafts |
 | `ANTHROPIC_API_KEY` | only with `LLM_BACKEND=anthropic`; also accepted by the Docker image's claude CLI |
+| `LLM_API_KEY` | only with `LLM_BACKEND=openai`, for a hosted provider; empty for Ollama or LM Studio |
 | `CLAUDE_CODE_OAUTH_TOKEN` | the claude CLI inside Docker (`claude setup-token`) |
 
 **Naukri search, ranking, quota**
@@ -1393,8 +1406,9 @@ values in `.env.example`; where the code's own default differs it is noted.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `none` |
-| `LLM_MODEL` | empty | the backend's default model |
+| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `openai`, `none` |
+| `LLM_MODEL` | empty | the backend's default model; required for `openai` |
+| `LLM_BASE_URL` | empty | `openai` only: the server up to `/v1`, e.g. `http://localhost:11434/v1`; empty is OpenAI |
 | `LLM_TIMEOUT_S` | 90 | per call |
 | `ANSWER_MODE` | auto | `auto`, `propose`, `ask` |
 | `JUDGE_ANSWERS` | true | honest inferences for unanswered questions; long answers on company forms |
