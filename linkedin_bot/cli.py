@@ -169,6 +169,8 @@ def ai_client(settings: LinkedInSettings, name: str) -> Any:
         return ClaudeCLIClient(timed)
     if name == "kiro":
         return KiroCLIClient(timed)
+    if name == "grok":
+        return build_client(replace(timed, llm_backend="grok-cli"))
     if name == "backend":
         return build_client(timed)
     return None

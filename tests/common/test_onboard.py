@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 #: The keys onboarding writes to .env; write_env_value also exports them, so each test unsets them first.
 ENV_KEYS = ("NAUKRI_EMAIL", "NAUKRI_PASSWORD", "PLATFORMS", "LLM_BACKEND", "ANTHROPIC_API_KEY", "PROFILE_PATH",
-            "RESUME_PATH", "TAILOR_RESUME", "LINKEDIN_TOPICS", "MORROW_USER_DIR", "MORROW_DATABASE_DIR")
+            "RESUME_PATH", "TAILOR_RESUME", "LINKEDIN_TOPICS", "MORROW_USER_DIR", "MORROW_DATABASE_DIR", "PIPELINE_AI_CLI")
 
 RESUME_TXT = """Asha Rao
 asha@example.com | +91 98765 43210 | Pune
@@ -94,6 +94,14 @@ def _env(home):
 def test_the_template_resume_fits_the_tailoring_code():
     sections = resume.parse_sections(good_tex())
     assert sections is not None and resume._HEADER_NAME.search(good_tex())
+
+
+def test_onboarding_grok_choice_persists_for_scoring_and_research(home):
+    run = onboard.Onboarding(root=home, user_dir=home / 'user', env_path=home / '.env',
+                             prompter=onboard.Prompter({'llm_backend': 'grok-cli'}, yes=True))
+    run.environment()
+    env = _env(home)
+    assert (env['LLM_BACKEND'], env['PIPELINE_AI_CLI']) == ('grok-cli', 'grok')
 
 
 def test_a_first_run_writes_every_file_the_bots_read(home):

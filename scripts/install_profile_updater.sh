@@ -36,7 +36,7 @@ if [ "$protected_folder" = true ]; then
   PROGRAM="<string>$PY_REAL</string><string>-m</string><string>naukri_bot.update_profile</string><string>--if-due</string>"
   ENVIRONMENT="  <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.grok/bin</string>
     <key>PYTHONPATH</key><string>$PY_SITE</string>
     <key>VIRTUAL_ENV</key><string>$PROJECT_DIR/venv</string>
     <key>MAX_START_DELAY_SECONDS</key><string>600</string>

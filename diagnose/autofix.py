@@ -1,4 +1,4 @@
-"""python3 -m diagnose.autofix [--day YYYY-MM-DD] [--cli auto|opencode|claude|kiro] [--no-settings] [--no-answers]
+"""python3 -m diagnose.autofix [--day YYYY-MM-DD] [--cli auto|opencode|claude|kiro|grok] [--no-settings] [--no-answers]
                              [--no-code] [--dry-run] [--timeout 3600] [--env PATH] [-v]
 
 Turns the day's funnel audit (user/reports/<day>/diagnostics.json) into changes.
@@ -14,6 +14,7 @@ autofix.dry-run.md and .json instead, so the record of a real run is never repla
   when a city was asked; the bad cached rows go, the Q:/A: file is corrected from profile.yaml;
 * code — the code changes the audit asks for are handed, as one bounded task list, to a local
   coding CLI: opencode, else Claude Code, else Kiro (AUTOFIX_CLI orders or restricts them).
+  Grok is not a coding CLI here: its tasks stay in the local report for manual review.
   The CLI may edit only the bot packages and tests; afterwards the test-suite must do no worse
   than before the run, no test may be deleted and no forbidden path touched, or everything the
   CLI changed is reverted. Nothing is ever committed.
@@ -404,13 +405,15 @@ def _delete_rows(db_path: Path, norms: List[str]) -> None:
 # --- code, through a coding CLI --------------------------------------------------------------------
 
 def cli_order(wanted: Optional[str] = None, which: Callable[[str], Optional[str]] = shutil.which) -> List[str]:
-    """The CLIs to try in order: --cli, else AUTOFIX_CLI (comma list), else opencode, claude, kiro; installed ones only."""
+    """Installed coding CLIs in order; retain a Grok selection so fix_code can report its refusal."""
     text = (wanted or "").strip().lower()
     if text in ("", "auto"):
         text = (os.getenv("AUTOFIX_CLI") or "").strip().lower()
+    if text in ("", "auto") and (os.getenv("PIPELINE_AI_CLI") or "").strip().lower() in ("grok", "grok-cli"):
+        return ["grok"]
     names = [part.strip() for part in text.split(",") if part.strip()] if text and text != "auto" else list(CLIS)
-    order = [name for name in names if name in BINARIES]
-    return [name for name in order if which(BINARIES[name])]
+    names = ["grok" if name == "grok-cli" else name for name in names]
+    return [name for name in names if name == "grok" or (name in BINARIES and which(BINARIES[name]))]
 
 
 def code_tasks(causes: Sequence[Dict[str, Any]], plan: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
@@ -662,15 +665,20 @@ def fix_code(repo: Path, day: str, causes: Sequence[Dict[str, Any]], plan: Optio
     tasks = code_tasks(causes, plan)
     result: Dict[str, Any] = {"tasks": tasks, "attempts": [], "used": "", "files": [], "kept": False, "tests": {},
                               "summary": "", "patch": ""}
-    proxies = {name: os.environ[name] for name in PROXY_VARIABLES if os.environ.get(name)}
-    research = "%d code tasks from %d code causes and the plan; CLIs installed, in order: %s%s." % (
-        len(tasks), sum(1 for c in causes if c.get("fix_kind") == "code"), ", ".join(clis) or "none",
-        ("; proxy variables set: " + ", ".join("%s=%s" % kv for kv in proxies.items())) if proxies else "")
-    result["proxies"] = proxies
+    research = "%d code tasks from %d code causes and the plan; CLI candidates, in order: %s." % (
+        len(tasks), sum(1 for c in causes if c.get("fix_kind") == "code"), ", ".join(clis) or "none")
     if not tasks:
         trail.add("Code changes through a coding CLI", research=research, verify="nothing to hand over",
                   check="nothing to check", execute="no change", ok=True)
         return result
+    if "grok" in clis:
+        # Even a text-only proposal becomes local code execution when pytest imports an edited file.
+        clis = [cli for cli in clis if cli != "grok"]
+        if not clis:
+            trail.add("Code changes through a coding CLI", research=research,
+                      verify="Grok coding autofix is disabled: local tests are not sandboxed",
+                      check="not run", execute="not applied: review the code tasks in this report", ok=False)
+            return result
     if not clis:
         trail.add("Code changes through a coding CLI", research=research,
                   verify="no coding CLI is installed (opencode, claude or kiro-cli)", check="not run",
@@ -687,6 +695,7 @@ def fix_code(repo: Path, day: str, causes: Sequence[Dict[str, Any]], plan: Optio
                   verify="dry run: the tree and the test baseline were not read", check="dry run",
                   execute="dry run: would hand %d tasks to %s" % (len(tasks), clis[0]), ok=True)
         return result
+    result["proxies"] = [name for name in PROXY_VARIABLES if name in os.environ]
     before = tree_state(repo)
     dirty_before = dirty_paths(repo)
     sub_before = submodule_state(repo)
@@ -941,7 +950,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="diagnose.autofix", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", default=None, help="Path to a .env file (default: ./.env); this is also the file the settings fix edits")
     parser.add_argument("--day", default=None, help="Audit day YYYY-MM-DD (default: the latest diagnostics.json)")
-    parser.add_argument("--cli", default="auto", help="auto (AUTOFIX_CLI, else opencode, claude, kiro), one name, or a comma-separated order")
+    parser.add_argument("--cli", default="auto", help="One name or a comma-separated order. auto uses AUTOFIX_CLI; "
+                        "without an explicit coding CLI, PIPELINE_AI_CLI=grok leaves code tasks for manual review, "
+                        "otherwise auto tries opencode, claude, kiro. Grok edits are never applied.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="Seconds one coding CLI may take (default %d)" % DEFAULT_TIMEOUT_S)
     parser.add_argument("--no-settings", action="store_true", help="Leave .env alone")
     parser.add_argument("--no-answers", action="store_true", help="Leave the saved answers alone")

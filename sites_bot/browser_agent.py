@@ -78,11 +78,22 @@ def tasks_left(settings: Settings) -> int:
     return max(0, settings.browser_agent_limit - _started)
 
 
+def backend_problem(settings: Settings) -> str:
+    """Check before preparing a privileged task, not just before launching its process."""
+    if settings.llm_backend.strip().casefold() not in ("grok-cli", "grok"):
+        return ""
+    problem = ("Grok browser agent unavailable: Grok 1.0.100 has no documented strict per-run MCP "
+               "configuration or hard USD budget. Finish this task manually or explicitly select "
+               "LLM_BACKEND=claude-cli to use the restricted Claude browser agent.")
+    logger.warning(problem)
+    return problem
+
+
 def reserve_task(settings: Settings) -> bool:
     """Share the per-run task limit with bounded non-application browser tasks."""
     from common.llm import out_of_quota
     global _started
-    if not settings.browser_agent or tasks_left(settings) <= 0 or out_of_quota():
+    if not settings.browser_agent or tasks_left(settings) <= 0 or backend_problem(settings) or out_of_quota():
         return False
     _started += 1
     return True
@@ -99,6 +110,10 @@ def cdp_endpoint(driver: Any) -> str:
 
 
 def should_take_over(settings: Settings, result: Any) -> bool:
+    return _eligible(settings, result) and not backend_problem(settings)
+
+
+def _eligible(settings: Settings, result: Any) -> bool:
     from common.llm import out_of_quota
 
     if not settings.browser_agent or tasks_left(settings) <= 0 or out_of_quota():
@@ -467,6 +482,8 @@ def run_agent(
     """
     from common.llm import _extract_json
 
+    if problem := backend_problem(settings):
+        return AgentRun(report=None, workdir=workdir, seconds=0.0, problem=problem)
     started = time.monotonic()
     workdir.mkdir(parents=True, exist_ok=True)
     run = AgentRun(report=None, workdir=workdir, seconds=0.0)
@@ -723,6 +740,8 @@ def finish_application(
     from .external import _current_url
     from . import application_brain as brain
 
+    if problem := backend_problem(settings):
+        return replace(previous, status=ApplyStatus.EXTERNAL_MANUAL, detail=f"{previous.detail}. {problem}")
     prior = brain.blocked(settings, job)
     if prior:
         return replace(previous, status=ApplyStatus.ALREADY_APPLIED if prior == 'confirmed' else ApplyStatus.EXTERNAL_MANUAL,
@@ -800,7 +819,7 @@ def take_over(
         if brain.claim(settings, job, result.url):
             brain.finish(settings, job, result, {})
         return result
-    if not should_take_over(settings, result):
+    if not _eligible(settings, result):
         return result
     return finish_application(driver, job, profile, settings, resume_pdf, dry_run, result)
 
@@ -854,6 +873,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     configure_logging(args.verbose)
     try:
         settings = config.load_settings(args.env, {"dry_run": True} if args.dry_run else {})
+        if backend_problem(settings):
+            return EXIT_CONFIG
         profile = profile_module.load_profile(settings)
     except Exception as exc:
         logger.error("Could not load settings or profile: %s", exc)

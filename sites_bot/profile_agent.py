@@ -1619,6 +1619,8 @@ def _verdict(result: ProfileCheck) -> Tuple[bool, str]:
 def repair(driver: Any, board: Board, settings: Settings, result: ProfileCheck, plan: Any, facts: str,
            email: str, files: Tuple[Path, ...], workdir: Path, profile: Optional[Profile] = None) -> ProfileCheck:
     """Send the agent back for the sections the page did not show, then check the page again."""
+    if problem := browser_agent.backend_problem(settings):
+        return replace(result, saved=False, why=problem)
     passes = max(0, int(getattr(settings, "profile_repair_passes", 0) or 0))
     for attempt in range(1, passes + 1):
         broken = result.needs_repair
@@ -1858,6 +1860,8 @@ def run(driver: Any, board: Board, settings: Settings, profile: Optional[Profile
     """One profile-agent run, checked; (saved, notes for memory and the log)."""
     from .accounts import account_email
 
+    if problem := browser_agent.backend_problem(settings):
+        return False, problem
     settings = agent_settings(settings)
     workdir = browser_agent.workdir_for(settings, "%s %s" % (board.label, label))
     workdir.mkdir(parents=True, exist_ok=True)

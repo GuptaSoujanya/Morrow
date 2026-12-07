@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from common import config as naukri_config
 from common import persona as persona_module
-from common.models import Settings
+from common.models import LLMBackend, Settings
 
 #: Topics come from user/inputs/persona.yaml (written by the first run); LINKEDIN_TOPICS
 #: in .env overrides them. There is no built-in list: it would be one person's.
@@ -52,7 +52,7 @@ class LinkedInSettings:
     browser_profile_dir: str = "user/browser/linkedin"
     headless: bool = False
     #: Who writes, who reviews, who reads the full article, who designs the card:
-    #: "claude" or "kiro" ("backend" writes with LLM_BACKEND; "none" skips a step;
+    #: "claude", "kiro" or "grok" ("backend" writes with LLM_BACKEND; "none" skips a step;
     #: an image of "card" keeps the Pillow card).
     writer: str = "claude"
     critic: str = "kiro"
@@ -77,10 +77,10 @@ class LinkedInSettings:
             problems.append("no LinkedIn topics: set them in user/inputs/persona.yaml (python3 -m pipeline onboard) "
                             "or LINKEDIN_TOPICS in .env")
         for key, value, allowed in (
-            ("LINKEDIN_WRITER", self.writer, ("claude", "kiro", "backend")),
-            ("LINKEDIN_CRITIC", self.critic, ("claude", "kiro", "none")),
-            ("LINKEDIN_RESEARCH", self.research, ("claude", "kiro", "none")),
-            ("LINKEDIN_IMAGE", self.image, ("claude", "kiro", "card")),
+            ("LINKEDIN_WRITER", self.writer, ("claude", "kiro", "grok", "backend")),
+            ("LINKEDIN_CRITIC", self.critic, ("claude", "kiro", "grok", "none")),
+            ("LINKEDIN_RESEARCH", self.research, ("claude", "kiro", "grok", "none")),
+            ("LINKEDIN_IMAGE", self.image, ("claude", "kiro", "grok", "card")),
         ):
             if value not in allowed:
                 problems.append("%s must be one of %s" % (key, ", ".join(allowed)))
@@ -113,6 +113,8 @@ def load_settings(
     naukri = naukri_config.load_settings(env_path, {})
     repo_root = Path(__file__).resolve().parent.parent
     defaults = LinkedInSettings()
+    if naukri.llm_backend == LLMBackend.GROK_CLI:
+        defaults.writer = defaults.critic = defaults.research = defaults.image = "grok"
 
     topics = naukri_config._env_list("LINKEDIN_TOPICS", defaults.topics) or list(persona_module.load_persona().topics)
     feeds = naukri_config._env_list("LINKEDIN_FEEDS", [])

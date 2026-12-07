@@ -693,8 +693,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.debug("No profile-update slot is due.")
             return EXIT_OK
         logger.info("Profile-update slot %s is due.", slot)
-        if not args.dry_run:
-            mark(state_path, slot, done=False)
+    scheduled_review = (slot is not None and not args.review
+                        and review_due(load_state(state_path), datetime.now(), settings.profile_review_days))
+    if args.review or scheduled_review:
+        from sites_bot import browser_agent
+
+        if browser_agent.backend_problem(settings):
+            return EXIT_CONFIG
+    if slot is not None and not args.dry_run:
+        mark(state_path, slot, done=False)
     keep_log(settings, "profile-update")
 
     if settings.max_start_delay_s > 0 and not args.dry_run:
@@ -704,8 +711,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     resume_pdf = _resume_to_upload(settings, state_path, args.dry_run)
     profile = None
-    scheduled_review = (slot is not None and not args.review
-                        and review_due(load_state(state_path), datetime.now(), settings.profile_review_days))
     if scheduled_review:
         logger.info("The whole-profile review is due (every %d day(s)); the agent runs after the headline.",
                     settings.profile_review_days)

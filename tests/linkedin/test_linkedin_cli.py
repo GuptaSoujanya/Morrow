@@ -56,6 +56,19 @@ def _settings(tmp_path, **overrides):
     return LinkedInSettings(**values)
 
 
+def test_grok_for_all_post_roles_without_changing_job_scoring(tmp_path, monkeypatch):
+    from common import grok_cli, llm
+
+    settings = _settings(tmp_path, writer="grok", critic="grok", research="grok", image="grok")
+    settings.naukri.llm_backend = "none"
+    monkeypatch.setattr(grok_cli, "executable", lambda: "/test/grok")
+    assert not settings.validate(needs_browser=False)
+    writer = cli.ai_client(settings, settings.writer)
+    assert isinstance(writer, llm.GrokCLIClient)
+    assert writer.settings.llm_timeout_s >= settings.ai_timeout_s
+    assert settings.naukri.llm_backend == "none"
+
+
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
     calls = {"browser": 0, "alerts": []}

@@ -69,14 +69,16 @@ def test_invalid_input_never_writes(setup, field, value):
     assert not setup.path('.env').exists()
 
 
-def test_env_preserves_credentials_and_never_interpolates_profile_text(setup):
+@pytest.mark.parametrize('provider', ['kiro', 'grok'])
+def test_env_preserves_credentials_and_never_interpolates_profile_text(setup, provider):
     setup.path('.env').write_text('NAUKRI_PASSWORD="keep-this"\nCUSTOM=value\nLLM_BACKEND=old\n')
     profile = {**PROFILE, 'full_name': "O'Brien ${HOME} `whoami`"}
-    setup.save({'revision': setup.status()['revision'], 'profile': profile, 'provider': 'kiro'})
+    setup.save({'revision': setup.status()['revision'], 'profile': profile, 'provider': provider})
     env = dotenv_values(setup.path('.env'), interpolate=False)
     assert env['NAUKRI_PASSWORD'] == 'keep-this' and env['CUSTOM'] == 'value'
     assert env['FIRSTNAME'] == "O'Brien" and env['LASTNAME'] == '${HOME} `whoami`'
-    assert setup.runtime_environment()['LLM_BACKEND'] == 'kiro-cli'
+    assert setup.runtime_environment()['LLM_BACKEND'] == provider + '-cli'
+    assert setup.runtime_environment()['PIPELINE_AI_CLI'] == provider
     assert 'NAUKRI_PASSWORD' not in setup.runtime_environment()
 
 
@@ -153,6 +155,50 @@ def test_interrupted_job_exposes_retry_and_never_claims_completion(setup):
     state = local_setup.LocalSetup(setup.root).status()
     assert not state['complete'] and state['generation']['state'] == 'error'
     assert finish(setup)['complete']
+
+
+def test_grok_preparation_uses_same_install_check_as_status(setup, monkeypatch):
+    from common import grok_cli
+
+    uploaded(setup)
+    setup.save({'revision': setup.status()['revision'], 'profile': PROFILE, 'provider': 'grok'})
+    monkeypatch.setattr(grok_cli, 'executable', lambda: None)
+    status = setup.status()
+    assert status['providers']['grok'] is False
+    with pytest.raises(local_setup.SetupError, match='Grok'):
+        setup.start({'revision': status['revision']})
+
+    monkeypatch.setattr(grok_cli, 'executable', lambda: '/synthetic/non-PATH/grok')
+    def grok_only(prompt, *, cli, web, **options):
+        assert (cli, web) == ('grok', False)
+        return '{"questions":[{"field":"phone","question":"Contact number?"}]}'
+
+    setup.ask = grok_only
+    assert setup.status()['providers']['grok'] is True
+    assert finish(setup)['complete']
+
+
+@pytest.mark.parametrize('action', ['extract', 'prepare'])
+def test_retry_after_installer_provider_switch_uses_grok(setup, monkeypatch, action):
+    from common import grok_cli
+    from scripts.setup_defaults import configure
+
+    uploaded(setup)
+    configure(setup.root, 'grok')
+    monkeypatch.setattr(grok_cli, 'executable', lambda: '/fixture/grok')
+    providers = []
+
+    def ask(prompt, *, cli, **options):
+        providers.append(cli)
+        return '{"questions":[{"field":"phone","question":"Phone number?"}]}'
+
+    setup.ask = ask
+    if action == 'prepare':
+        assert finish(setup)['complete']
+    else:
+        setup.extract_resume({'revision': setup.status()['revision']})
+        setup.extraction_worker.join(5)
+    assert providers == ['grok']
 
 
 def test_busy_runner_and_symlinks_do_not_modify_inputs(setup, tmp_path):

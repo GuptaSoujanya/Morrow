@@ -19,7 +19,7 @@
 # Settings come from .env; the environment overrides it (TARGET_APPLICATIONS, PLATFORM_LIMIT ...).
 set -u
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH:$HOME/.grok/bin"
 # A local Anthropic proxy in the shell (headroom) answers the claude CLI with 421s.
 unset ANTHROPIC_BASE_URL HEADROOM_BACKEND CLAUDE_PROXY_PORT CLAUDE_AGENT_SDK_VERSION HEADROOM_HOST HEADROOM_PORT HEADROOM_MODE HEADROOM_MEMORY_ENABLED
 # Naukri answers headless Chrome with an access-denied page.

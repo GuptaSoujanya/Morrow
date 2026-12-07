@@ -49,13 +49,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     configure_logging(args.verbose)
 
     from common import profile as profile_module
-    from sites_bot import platforms
+    from sites_bot import browser_agent, platforms
 
     from . import cli
     from . import config as config_module
 
     try:
         settings = config_module.load_settings(args.env)
+        if browser_agent.backend_problem(settings.naukri):
+            return EXIT_CONFIG
         profile = profile_module.load_profile(settings.naukri)
     except Exception as exc:
         logger.error("Could not load settings or profile facts: %s", exc)

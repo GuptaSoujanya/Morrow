@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from common.models import Profile, Settings
+from common.run import EXIT_CONFIG, EXIT_OK
 from leads import mail, store
 
 
@@ -235,6 +236,25 @@ def test_main_reads_through_the_browser_when_no_inbox_has_a_password(monkeypatch
     store.record(_settings(tmp_path), [_lead()])
     assert mail.main(["--dry-run"]) == 0
     assert seen[-1] == (2, 10, True)
+
+
+@pytest.mark.parametrize("flags,expected", [([], EXIT_CONFIG), (["--dry-run"], EXIT_OK), (["--no-send"], EXIT_OK)])
+def test_main_grok_browser_refusal_is_not_a_successful_scan(tmp_path, monkeypatch, flags, expected):
+    from common import config, llm, profile, report
+    from sites_bot import accounts, replies
+
+    settings = _settings(tmp_path, llm_backend="grok-cli")
+    monkeypatch.setattr(config, "load_settings", lambda _: settings)
+    monkeypatch.setattr(profile, "load_profile", lambda _: Profile())
+    monkeypatch.setattr(llm, "build_client", lambda _: None)
+    monkeypatch.setattr(accounts, "account_email", lambda _: "fixture@example.test")
+    monkeypatch.setattr(replies, "inboxes", lambda *_: [])
+    monkeypatch.setattr(report, "update_quietly", lambda _: None)
+    searched = []
+    monkeypatch.setattr(mail.gmail_browser, "candidate_profiles", lambda _: searched.append(True) or [])
+
+    assert mail.main(flags) == expected
+    assert searched == ([] if expected == EXIT_CONFIG else [True])
 
 
 @pytest.mark.parametrize("subject,expected", [("Interview", "Re: Interview"), ("RE: Interview", "RE: Interview")])

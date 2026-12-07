@@ -31,7 +31,7 @@ from .profile import ProfileError, _dates_as_text, extract_pdf_text, load_profil
 from .shared_files import atomic_write_text, locked_file
 
 MAX_RESUME_BYTES = 5 * 1024 * 1024
-PROVIDER_BINARIES = {'claude': 'claude', 'kiro': 'kiro-cli', 'codex': 'codex'}
+PROVIDERS = ('claude', 'kiro', 'codex', 'grok')
 TEXT_FIELDS = {'full_name', 'email', 'phone', 'current_location', 'highest_qualification', 'work_authorization'}
 LIST_FIELDS = {'titles', 'skills', 'preferred_locations'}
 NUMBER_FIELDS = {'total_experience_years': 80, 'notice_period_days': 730, 'current_ctc_lpa': 10000, 'expected_ctc_lpa': 10000}
@@ -78,9 +78,13 @@ class SetupError(ValueError):
 
 
 def _setup_provider(value):
-    if not isinstance(value, str) or value not in PROVIDER_BINARIES:
-        raise SetupError(400, 'Choose Claude, Kiro, or Codex.')
+    if not isinstance(value, str) or value not in PROVIDERS:
+        raise SetupError(400, 'Choose Claude, Kiro, Codex, or Grok.')
     return value
+
+
+def _provider_installed(provider: str) -> bool:
+    return bool(shutil.which('codex') if provider == 'codex' else ai_cli.chosen_cli(provider))
 
 
 def _text(value, label, limit=3000):
@@ -255,9 +259,20 @@ class LocalSetup:
         except (yaml.YAMLError, ValueError):
             raise SetupError(409, 'Your existing profile needs a correction. Open My profile & files before continuing.') from None
 
+    def _configured_provider(self):
+        backend = dotenv_values(self.path('.env'), interpolate=False).get('LLM_BACKEND') or ''
+        provider = backend.removesuffix('-cli')
+        return provider if provider in PROVIDERS else None
+
+    def _provider(self, manifest):
+        configured = self._configured_provider()
+        if configured and configured != manifest.get('provider_at_selection'):
+            return configured
+        return manifest.get('provider') or configured or 'claude'
+
     def _revision(self):
         manifest = self._manifest()
-        value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), manifest.get('provider'),
+        value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), self._provider(manifest),
                  manifest.get('profile_draft'), manifest.get('review_step')]
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -274,16 +289,14 @@ class LocalSetup:
             resume = data.get('resume')
             if resume and not self.path('user/resume/onboarding.pdf').is_file():
                 resume = None
-            existing_env = dotenv_values(self.path('.env'))
-            configured = (existing_env.get('LLM_BACKEND') or '').removesuffix('-cli')
-            provider = data.get('provider') or (configured if configured in PROVIDER_BINARIES else 'claude')
+            provider = self._provider(data)
             return {'profile': profile, 'resume': resume, 'provider': provider,
                     'profile_draft': data.get('profile_draft', profile), 'extraction': extraction,
                     'review_step': data.get('review_step', 'profile'),
                     'revision': self._revision(), 'generation': job,
                     'complete': bool(data.get('complete') and self.path('user/inputs/answers.txt').is_file()),
                     'needs_setup': not profile or bool(data and not data.get('complete')),
-                    'providers': {name: bool(shutil.which(binary)) for name, binary in PROVIDER_BINARIES.items()},
+                    'providers': {name: _provider_installed(name) for name in PROVIDERS},
                     'pdf_reader': bool(shutil.which('pdftotext')), 'storage_path': str(self.root / 'user'),
                     'answers_path': 'user/inputs/answers.txt'}
 
@@ -338,7 +351,7 @@ class LocalSetup:
                 self._write('user/inputs/backups/profile-before-setup.yaml', previous)
             self._write('user/inputs/profile.yaml', yaml.safe_dump(profile, sort_keys=False, allow_unicode=True))
             self._configure(profile, provider, bool(data.get('resume')))
-            data.update(provider=provider, complete=False, generation={'state': 'idle'},
+            data.update(provider=provider, provider_at_selection=provider, complete=False, generation={'state': 'idle'},
                         profile_draft=profile, profile_reviewed=True, review_step='preferences')
             self._save_manifest(data)
             return self.status()
@@ -401,7 +414,7 @@ class LocalSetup:
                 return self.status()
             self._check_change(body)
             data = self._manifest()
-            provider = _setup_provider(body.get('provider', data.get('provider', 'claude')))
+            provider = _setup_provider(body.get('provider', self._provider(data)))
             if self.closed:
                 raise SetupError(409, 'The dashboard is closing. Restart it to read your resume.')
             if not data.get('resume') or not self.path('user/resume/onboarding.pdf').is_file():
@@ -416,6 +429,7 @@ class LocalSetup:
 
     def _start_extraction(self, data, resume_text):
         job_id = uuid.uuid4().hex
+        data['provider_at_selection'] = self._configured_provider()
         data['extraction'] = {'state': 'running', 'id': job_id,
                               'message': 'Reading your resume and finding details for your profile…'}
         self._save_manifest(data)
@@ -482,8 +496,8 @@ class LocalSetup:
                 raise SetupError(400, 'Review your resume details and job preferences before preparing answers.')
             if not data.get('resume') or not self.path('user/resume/onboarding.pdf').is_file():
                 raise SetupError(400, 'Upload your resume before preparing answers.')
-            provider = _setup_provider(data.get('provider', 'claude'))
-            if not shutil.which(PROVIDER_BINARIES[provider]):
+            provider = _setup_provider(self._provider(data))
+            if not _provider_installed(provider):
                 if provider == 'codex':
                     raise SetupError(400, 'Install the OpenAI Codex CLI, run codex login, then retry.')
                 raise SetupError(400, f'{provider.title()} is not installed. Run bash setup.sh --provider {provider}, then retry.')

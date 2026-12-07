@@ -95,6 +95,7 @@ def load_settings(
         "resume_path": os.getenv("RESUME_PATH", defaults.resume_path),
         "db_path": os.getenv("DB_PATH") or defaults.db_path,
         "daily_quota": _env_int("DAILY_QUOTA", defaults.daily_quota),
+        "early_access_limit": _env_int("EARLY_ACCESS_LIMIT", defaults.early_access_limit),
         "target_applications": _env_int(
             "TARGET_APPLICATIONS", defaults.target_applications
         ),
