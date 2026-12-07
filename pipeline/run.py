@@ -52,11 +52,9 @@ the other writing stages use claude (--cli claude|kiro or PIPELINE_AI_CLI picks 
 """
 
 import argparse
-import fcntl
 import importlib
 import logging
 import os
-import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -71,7 +69,7 @@ from common.run import (EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_OK, 
                         outside_run_window)
 
 from . import briefing, content, lanes as lanes_module, learning
-from common import paths
+from common import os_compat, paths
 
 logger = logging.getLogger(__name__)
 
@@ -373,13 +371,13 @@ def write_index(mem: memory_module.Memory) -> None:
         # and reload under it so a late writer cannot restore older statuses.
         mem.folder.mkdir(parents=True, exist_ok=True)
         with (mem.folder / ".lock").open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            os_compat.lock(handle)
             try:
                 current = memory_module.Memory(mem.folder, mem.day)
                 briefing.write_index(current.day, {name: current.stage(name) for name in current.planned()},
                                      current.history(), current.today["applied"])
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                os_compat.unlock(handle)
     except OSError as exc:
         logger.warning("Could not write the briefing index: %s", exc)
 
@@ -541,8 +539,11 @@ def show(args: argparse.Namespace, sites: List[str]) -> None:
                         lanes_module.watch_url(site))
         else:
             logger.warning("[pipeline] %s has no container in docker-compose.yml", site)
-    if not getattr(args, "no_watch", False) and sys.platform == "darwin":
-        subprocess.run(["open", str(page.resolve())], check=False)
+    if not getattr(args, "no_watch", False):
+        try:
+            os_compat.open_path(str(page.resolve()))
+        except OSError as exc:
+            logger.info("[pipeline] Open %s to watch the containers (%s)", page.resolve(), exc)
 
 
 def check_day(mem: "memory_module.Memory", ran: List[str]) -> None:

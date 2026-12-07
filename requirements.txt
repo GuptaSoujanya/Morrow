@@ -1,7 +1,7 @@
 # Naukri Auto-Apply Bot Dependencies
 # Install with: pip install -r requirements.lock (exact, hashed versions)
-# Regenerate the lock after editing this file:
-#   uv pip compile requirements.txt --generate-hashes --python-version 3.12 -o requirements.lock
+# Regenerate the lock after editing this file (one lock for macOS, Linux and Windows):
+#   uv pip compile requirements.txt --generate-hashes --python-version 3.12 --universal -o requirements.lock
 #
 # Needs Python 3.11+ (Pillow 13); tested on Python 3.12.
 # Upper bounds are deliberate: Naukri's DOM changes often enough that an
@@ -40,7 +40,8 @@ markdown-it-py>=3.0,<5.0
 # legacy/Naukri-Edge.py parses with html5lib and writes results with pandas.
 # naukri_bot uses lxml and sqlite3 (stdlib) instead.
 html5lib>=1.1,<2.0
-pandas>=1.3.0,<3.0.0
+# pandas 2 publishes no Windows ARM64 wheel, so it is skipped there rather than built from source.
+pandas>=1.3.0,<3.0.0; sys_platform != "win32" or platform_machine != "ARM64"
 
 # --- Optional ---
 # The default LLM backend shells out to the `claude` CLI, which needs no API

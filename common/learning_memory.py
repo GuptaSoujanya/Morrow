@@ -6,14 +6,13 @@ overwriting each other. Legacy files are imported once and left untouched.
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 
-from . import paths
+from . import os_compat, paths
 
 _lock = threading.RLock()
 
@@ -85,7 +84,7 @@ def transact(root, change=None, *, studied=None):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "learning.json"
     with _lock, (folder / "learning.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        os_compat.lock(lock)
         exists = path.exists()
         data = _validate(_json(path, None)) if exists else _initial(root, studied)
         before = json.dumps(data, sort_keys=True)
@@ -102,11 +101,7 @@ def transact(root, change=None, *, studied=None):
                     output.flush()
                     os.fsync(output.fileno())
                 os.replace(name, path)
-                descriptor = os.open(folder, os.O_RDONLY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                os_compat.fsync_directory(folder)
             finally:
                 if name and os.path.exists(name):
                     os.unlink(name)

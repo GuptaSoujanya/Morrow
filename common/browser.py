@@ -3,7 +3,9 @@
 import logging
 import math
 import os
+import platform
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -20,6 +22,7 @@ from selenium.webdriver.remote.webelement import WebElement
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.microsoft import EdgeChromiumDriverManager
 
+from . import os_compat
 from .models import Settings
 
 
@@ -47,19 +50,33 @@ DRIVER_LOOKUP_LOCK = "morrow-driver-lookup.lock"
 
 def find_chromedriver(options: webdriver.ChromeOptions) -> str:
     try:
-        import fcntl
-
         SELENIUM_CACHE.mkdir(parents=True, exist_ok=True)
         handle = open(SELENIUM_CACHE / DRIVER_LOOKUP_LOCK, "a")
-    except (ImportError, OSError) as exc:
+    except OSError as exc:
         logger.debug("No lock for the chromedriver lookup (%s); looking it up unlocked.", exc)
         return DriverFinder(ChromeService(), options).get_driver_path()
     with handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        os_compat.lock(handle)
         try:
             return DriverFinder(ChromeService(), options).get_driver_path()
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            os_compat.unlock(handle)
+
+
+def chromedriver_path() -> str:
+    """CHROMEDRIVER, else the system driver where Chrome for Testing has none, else webdriver-manager's.
+
+    There is no linux-arm64 chromedriver to download (webdriver-manager would fetch the
+    x86-64 one), so ARM Linux uses the distribution's package, as the Docker image does.
+    """
+    configured = os.environ.get("CHROMEDRIVER")
+    if configured:
+        return configured
+    if sys.platform.startswith("linux") and platform.machine().lower() in ("aarch64", "arm64"):
+        system = shutil.which("chromedriver")
+        if system:
+            return system
+    return ChromeDriverManager().install()
 
 
 def chromedriver_service(
@@ -82,16 +99,18 @@ def chromedriver_service(
     return ChromeService(str(wrapper), log_output=log_output, env={**os.environ, "MORROW_CHROMEDRIVER": path})
 
 
+# The platform part names the system Chrome really runs on: a Mac user agent from a Linux
+# or Windows browser contradicts navigator.platform, which sites read as a bot signal.
+# Chrome reports these exact strings on every CPU, ARM included.
+_UA_PLATFORM = ("Windows NT 10.0; Win64; x64" if os.name == "nt"
+                else "Macintosh; Intel Mac OS X 10_15_7" if sys.platform == "darwin"
+                else "X11; Linux x86_64")
 _CHROME_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "Mozilla/5.0 (%s) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/131.0.0.0 Safari/537.36" % _UA_PLATFORM
 )
-_EDGE_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-)
+_EDGE_USER_AGENT = _CHROME_USER_AGENT + " Edg/131.0.0.0"
 _STEALTH_SCRIPT = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
 Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
@@ -262,8 +281,7 @@ def _try_create_driver(settings: Settings, use_profile: bool) -> webdriver.Remot
     try:
         options = _chrome_options(settings, profile_dir_for(settings, "chrome") if use_profile else None)
         driver = webdriver.Chrome(
-            # CHROMEDRIVER (the Docker image) skips the download: there is no linux-arm64 build to fetch.
-            service=chromedriver_service(options, os.environ.get("CHROMEDRIVER") or ChromeDriverManager().install()),
+            service=chromedriver_service(options, chromedriver_path()),
             options=options,
         )
         configured = _configure_driver(driver)

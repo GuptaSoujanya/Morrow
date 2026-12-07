@@ -201,12 +201,12 @@ def test_lease_removal_waits_for_in_flight_input_before_agent_can_resume(registe
     assert entered.wait(1)
     descriptor = os.open(marker(directory), os.O_RDONLY)
     try:
-        browser_preview.fcntl.flock(descriptor, browser_preview.fcntl.LOCK_SH)
+        browser_preview.os_compat.lock(descriptor, shared=True)
         finish.set()
         assert not resumed.wait(.05), "Automation resumed while authorized input was still running"
         assert marker(directory).exists()
     finally:
-        browser_preview.fcntl.flock(descriptor, browser_preview.fcntl.LOCK_UN)
+        browser_preview.os_compat.unlock(descriptor)
         os.close(descriptor)
         finish.set()
         worker.join(2)
@@ -218,7 +218,7 @@ def test_failed_input_drain_lock_never_resumes_automation(registered, monkeypatc
     def fail(*args):
         raise OSError("Synthetic lease lock failure")
     resumed = []
-    monkeypatch.setattr(browser_preview.fcntl, "flock", fail)
+    monkeypatch.setattr(browser_preview.os_compat, "lock", fail)
     with pytest.raises(OSError, match="lease lock failure"):
         with browser_preview.assistance(driver) as enabled:
             assert enabled

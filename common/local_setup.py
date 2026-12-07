@@ -23,7 +23,7 @@ import uuid
 import yaml
 from dotenv import dotenv_values
 
-from . import ai_cli, answer_learning
+from . import ai_cli, answer_learning, os_compat
 from .answers import AnswerBook, _profile_fingerprint, parse_answers
 from .llm import _extract_json
 from .models import Settings
@@ -224,7 +224,7 @@ class LocalSetup:
     def _write(self, relative, value):
         target = self.path(relative)
         atomic_write_text(target, value)
-        target.chmod(0o600)
+        os_compat.chmod(target, 0o600)
 
     def _manifest(self):
         try:

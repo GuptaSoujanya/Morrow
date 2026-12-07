@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from common import os_compat
 from common.models import ApplyStatus
 
 SKILLS = Path(__file__).parent / 'skills' / 'application'
@@ -221,7 +222,7 @@ def resolve(settings, job_id, outcome):
             raise ValueError('This application does not need submission review.')
         if row[0] == 'running' and row[1]:
             try:
-                os.kill(row[1], 0)
+                os_compat.probe(row[1])
             except ProcessLookupError:
                 pass
             except PermissionError:

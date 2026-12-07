@@ -8,7 +8,6 @@ Pillow card from card.py instead.
 import logging
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any, List, Optional
 
 from PIL import Image, ImageStat
 
-from common import ai_cli
+from common import ai_cli, connections
 from common import persona as persona_module
 
 from .news import Article
@@ -29,11 +28,6 @@ SCALE = 2
 MAX_DESIGNS = 2
 CHROME_TIMEOUT_S = 90
 MIN_CONTRAST = 12.0
-
-_CHROME_PATHS = (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-)
 
 _PROMPT = """Design a LinkedIn image card as ONE self-contained HTML document.
 
@@ -79,14 +73,7 @@ def find_chrome() -> Optional[str]:
     configured = os.getenv("LINKEDIN_CHROME", "").strip()
     if configured:
         return configured if os.path.exists(configured) else None
-    for path in _CHROME_PATHS:
-        if os.path.exists(path):
-            return path
-    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    return connections.chrome_binary() or None
 
 
 def html_from(answer: str) -> Optional[str]:

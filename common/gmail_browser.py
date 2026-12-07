@@ -18,7 +18,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
-from . import connections
+from . import connections, os_compat
 
 
 class DraftVerificationError(ValueError):
@@ -235,7 +235,7 @@ class GmailDrafts:
         with tempfile.TemporaryDirectory(prefix='morrow-resume-') as folder:
             attachment = Path(folder) / filename
             attachment.write_bytes(payload)
-            attachment.chmod(0o600)
+            os_compat.chmod(attachment, 0o600)
             self.driver.find_element(By.CSS_SELECTOR, 'input[type=file][name=Filedata]').send_keys(str(attachment))
             self.wait(lambda _: self.verify_open(subject, body, filename, row['recipient']), seconds=90)
             self.close_compose()

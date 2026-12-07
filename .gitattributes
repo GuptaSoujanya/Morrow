@@ -1,0 +1,5 @@
+# Windows runs .cmd files with cmd.exe, which needs CRLF; shell scripts run in Linux
+# containers and on macOS, where a CR breaks them, so keep them LF on a Windows checkout too.
+*.cmd text eol=crlf
+*.sh text eol=lf
+scripts/morrow text eol=lf

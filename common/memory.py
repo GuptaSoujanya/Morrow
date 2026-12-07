@@ -8,7 +8,6 @@ user/memory/profiles.json tracks every board profile the bots created or updated
 with its link, so the checkpoint links straight to each profile.
 """
 
-import fcntl
 import json
 import os
 import threading
@@ -17,6 +16,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+from . import os_compat
 from .models import ApplyStatus
 from .pipeline_diagnostics import process_alive, sanitize_detail
 from .shared_files import atomic_write_text, locked_file
@@ -137,13 +137,13 @@ class Memory:
         with self._lock:
             self.folder.mkdir(parents=True, exist_ok=True)
             with open(self.folder / ".lock", "w") as handle:
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                os_compat.lock(handle)
                 try:
                     self.data = self._load()
                     yield
                     self.save()
                 finally:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+                    os_compat.unlock(handle)
 
     @property
     def today(self) -> Dict[str, Any]:

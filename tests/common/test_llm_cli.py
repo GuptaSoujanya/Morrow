@@ -16,6 +16,22 @@ def _kiro(monkeypatch, returncode, stdout):
     return llm.KiroCLIClient(Settings())
 
 
+def test_claude_gets_the_request_on_stdin_and_kiro_as_an_argument(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    monkeypatch.setattr(llm, "out_of_quota", lambda: False)
+    assert llm.ClaudeCLIClient(Settings()).complete_json("rank this", "{}") == {"ok": True}
+    assert llm.KiroCLIClient(Settings()).complete_json("rank this", "{}") == {"ok": True}
+    (claude, given), (kiro, kiro_given) = calls
+    assert claude == ["claude", "-p"] and "rank this" in given["input"] and "stdin" not in given
+    assert "rank this" in kiro[-1] and kiro_given["stdin"] is subprocess.DEVNULL
+
+
 def test_a_complete_json_reply_counts_even_when_the_cli_exits_non_zero(monkeypatch):
     """Kiro printed a whole edit plan for Hirist and then exited 1; the plan was thrown away and the
     agent worked without one for 100 minutes."""

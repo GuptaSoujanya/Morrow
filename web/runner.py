@@ -13,6 +13,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from common import os_compat
+
 from . import state
 from .state import Command
 from .run_isolation import board_site, BOARD_LANES
@@ -226,7 +228,7 @@ class Runner:
         run, runtime_env = prepared or self._prepare_run(command, action, day, resources)
         try:
             run.preview_store = tempfile.TemporaryDirectory(prefix=f"morrow-browser-{run.id[:8]}-", ignore_cleanup_errors=True)
-            run.proc = subprocess.Popen(command.argv, cwd=str(state.APPLY), stdin=subprocess.DEVNULL,
+            run.proc = os_compat.popen_group(command.argv, cwd=str(state.APPLY), stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         env={**inherited_environment(), "PYTHONUNBUFFERED": "1", **runtime_env, **dict(command.env),
                                              **{key: value for key, value in runtime_env.items() if key in
@@ -237,8 +239,7 @@ class Runner:
                                              # Browser windows belong to the run itself. The
                                              # dashboard only counts them; never inherit an
                                              # obsolete remote-control/sign-in lease flag.
-                                             "MORROW_BROWSER_INTERACTIVE": "false"},
-                                        start_new_session=True)
+                                             "MORROW_BROWSER_INTERACTIVE": "false"})
         except OSError as exc:
             self._clear_browser_preview(run)
             raise RuntimeError(f"Could not start {command.label}: {exc}") from None
@@ -373,7 +374,7 @@ class Runner:
         code = run.proc.wait()
         try:
             reader.join(timeout=READ_GRACE_S)
-            for sig in (signal.SIGTERM, signal.SIGKILL):
+            for sig in (signal.SIGTERM, os_compat.SIGKILL):
                 if not reader.is_alive() and not self._group_alive(run):
                     break
                 try:
@@ -590,9 +591,9 @@ class Runner:
         if run.proc is None:
             return False
         try:
-            # Popen(start_new_session=True) makes the owned PID its group ID.
+            # popen_group makes the owned process its own group (a Job Object on Windows).
             # Probe only that group; never discover or signal unrelated Chrome.
-            os.killpg(run.proc.pid, 0)
+            os_compat.killpg(run.proc, 0)
             return True
         except ProcessLookupError:
             return False
@@ -604,7 +605,7 @@ class Runner:
     def _signal(run: Run, sig: int, include_children: bool = False) -> None:
         if run.proc is not None and (include_children or run.proc.poll() is None):
             try:
-                os.killpg(run.proc.pid, sig)
+                os_compat.killpg(run.proc, sig)
             except ProcessLookupError:
                 pass
 
@@ -620,7 +621,7 @@ class Runner:
             if run.proc is not None and run.proc.poll() is not None:
                 return False, "This agent has finished. Its remaining output is being collected."
             if run.stopping:
-                self._signal(run, signal.SIGKILL)
+                self._signal(run, os_compat.SIGKILL)
                 self._say("Force stop requested. Closing this agent now.", run.id)
                 return True, "Forced to stop."
             run.stopping = True
@@ -642,7 +643,7 @@ class Runner:
                 run.proc.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 pass
-            self._signal(run, signal.SIGKILL, include_children=True)
+            self._signal(run, os_compat.SIGKILL, include_children=True)
         with self.lock:
             retained = list(self.runs.values())
         for run in retained:

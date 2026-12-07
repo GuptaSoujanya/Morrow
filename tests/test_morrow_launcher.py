@@ -3,9 +3,13 @@ import importlib.util
 from pathlib import Path
 import stat
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
+
+# POSIX process groups, ps and symlinks; tests/test_morrow_launcher_windows.py covers Windows.
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX launcher paths")
 
 
 @pytest.fixture

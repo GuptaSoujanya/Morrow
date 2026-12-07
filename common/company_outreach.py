@@ -15,6 +15,7 @@ from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from . import os_compat
 from . import company_store as store, company_research, guardrails, resume, outreach_progress as progress
 from .public_web import fetch_page
 from sites_bot import cold_email as mail
@@ -410,7 +411,7 @@ def connect_gmail(settings, sender, password, factory=imaplib.IMAP4_SSL):
         lines = path.read_text().splitlines() if path.is_file() else []
         lines = [line for line in lines if line.split('=',1)[0].strip() not in values]
         if path.is_file():
-            path.chmod(0o600)
+            os_compat.chmod(path, 0o600)
         atomic_write_text(path, '\n'.join(lines+[f'{key}={value}' for key,value in values.items()])+'\n')
         os.environ.update(values)
     return dict(connected=True, sender=sender)

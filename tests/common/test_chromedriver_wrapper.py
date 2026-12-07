@@ -41,20 +41,18 @@ def test_without_a_known_path_selenium_finds_the_driver_first(mac, monkeypatch, 
 
 
 def test_driver_lookups_wait_for_each_other(mac, monkeypatch, tmp_path):
-    import fcntl
-
     monkeypatch.setattr(browser, "SELENIUM_CACHE", tmp_path / "selenium")
     seen = {}
 
     def locked_lookup(self):
         probe = open(tmp_path / "selenium" / browser.DRIVER_LOOKUP_LOCK, "a")
         try:
-            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            browser.os_compat.lock(probe, blocking=False)
         except BlockingIOError:
             seen["held"] = True
         else:
             seen["held"] = False
-            fcntl.flock(probe, fcntl.LOCK_UN)
+            browser.os_compat.unlock(probe)
         probe.close()
         return "/found/chromedriver"
 

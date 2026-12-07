@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from . import paths, persona as persona_module
+from . import os_compat, paths, persona as persona_module
 from .config import load_settings, write_env_value
 from .models import LLMBackend
 
@@ -299,7 +299,7 @@ class Onboarding:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         if mode is not None:
-            os.chmod(path, mode)
+            os_compat.chmod(path, mode)
         self.written.append(path)
         return path
 
@@ -343,7 +343,7 @@ class Onboarding:
             if not example.exists():
                 raise OnboardError("neither %s nor .env.example exists" % self.env_path)
             shutil.copy(example, self.env_path)
-            os.chmod(self.env_path, 0o600)
+            os_compat.chmod(self.env_path, 0o600)
             self.written.append(self.env_path)
             self.say("Wrote %s from .env.example." % self.env_path)
         if self.user_dir.resolve() != (self.root / paths.DEFAULT_USER_DIR).resolve():

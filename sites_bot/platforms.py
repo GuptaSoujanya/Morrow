@@ -757,7 +757,7 @@ def run_board(
         time.sleep(PAGE_WAIT_S)
         if signed_out(driver, board):
             logger.error(
-                "%s is signed out in the bot's browser. Sign in once with: scripts/google_login.sh %s",
+                "%s is signed out in the bot's browser. Sign in once with: scripts/google_login.py %s",
                 board.label, board.home)
             return summary
         if board.name in _QUESTIONNAIRES and not dry_run:
@@ -996,7 +996,7 @@ def update_profile(driver: Any, board: Board, settings: Settings, profile: Profi
     time.sleep(PAGE_WAIT_S)
     if signed_out(driver, board):
         if not create:
-            logger.error("%s is signed out. Sign in once with scripts/google_login.sh (or pass --create-profile), "
+            logger.error("%s is signed out. Sign in once with scripts/google_login.py (or pass --create-profile), "
                          "then run again.", board.label)
             return False
         if not create_profile(driver, board, settings, profile, resume_pdf, dry_run):

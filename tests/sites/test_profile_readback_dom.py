@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 
+from common.connections import chrome_binary
 from sites_bot.profile_agent import _TEXT_JS
 
 
@@ -22,7 +23,7 @@ const assert = require('node:assert/strict');
 let raw=''; process.stdin.on('data', chunk => raw += chunk);
 process.stdin.on('end', async () => {
   const browser=await chromium.launch({headless:true,
-    executablePath:process.env.CHROMIUM_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
+    executablePath:process.env.CHROMIUM_PATH});
   try {
     const page=await browser.newPage();
     await page.route('**/*', route => route.abort());
@@ -44,7 +45,7 @@ process.stdin.on('end', async () => {
   } finally { await browser.close(); }
 });
 """
-    result = subprocess.run(['node', '-e', script], cwd=root, input=json.dumps(_TEXT_JS),
+    result = subprocess.run(['node', '-e', script], cwd=root, env={**os.environ, 'CHROMIUM_PATH': os.getenv('CHROMIUM_PATH') or chrome_binary()}, input=json.dumps(_TEXT_JS),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert 'Profile reader DOM contract passed' in result.stdout

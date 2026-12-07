@@ -13,7 +13,6 @@ additional protection; unavailable donors produce a fresh session-only profile.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -23,7 +22,7 @@ import stat
 import tempfile
 from typing import Dict, Iterable, Optional
 
-from common import connections
+from common import connections, os_compat
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +45,7 @@ class _DonorChanged(OSError):
 
 def _path(raw: str) -> Path:
     path = Path(raw).expanduser().absolute()
-    if path.is_symlink():
+    if os_compat.is_link(path):
         raise ValueError("Automation profile directories cannot be symbolic links.")
     return path.resolve()
 
@@ -60,7 +59,7 @@ def profile_dir(lane: str, base: str) -> Optional[Path]:
     source = _path(base)
     root = source.parent / "lanes"
     folder = root / lane
-    if root.is_symlink() or folder.is_symlink():
+    if os_compat.is_link(root) or os_compat.is_link(folder):
         raise ValueError("Site browser profiles cannot be symbolic links.")
     if source == folder or source in folder.parents or folder in source.parents:
         raise ValueError("A site browser profile must be separate from its source.")
@@ -68,26 +67,26 @@ def profile_dir(lane: str, base: str) -> Optional[Path]:
 
 
 def _private_directory(folder: Path) -> None:
-    if folder.is_symlink():
+    if os_compat.is_link(folder):
         raise ValueError("Site browser profiles cannot be symbolic links.")
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+    if not stat.S_ISDIR(info.st_mode) or not os_compat.owned(folder, info):
         raise ValueError("Site browser profiles must be directories owned by this user.")
-    folder.chmod(0o700)
+    os_compat.chmod(folder, 0o700)
 
 
 @contextlib.contextmanager
 def _preparation_lock(root: Path, lane: str):
     _private_directory(root)
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
-    descriptor = os.open(root / (".%s.prepare.lock" % lane), flags, 0o600)
+    path = root / (".%s.prepare.lock" % lane)
+    descriptor = os_compat.open_no_follow(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or not os_compat.owned(descriptor, info) or info.st_nlink != 1:
             raise ValueError("The browser preparation lock is not a private regular file.")
-        os.fchmod(descriptor, 0o600)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        os_compat.chmod(path, 0o600, fd=descriptor)
+        os_compat.lock(descriptor)
         yield
     finally:
         os.close(descriptor)
@@ -95,25 +94,25 @@ def _preparation_lock(root: Path, lane: str):
 
 def _write_marker(folder: Path) -> None:
     marker = folder / connections.MARKER
-    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    descriptor = os_compat.open_no_follow(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         json.dump({"version": 1, "session_only": True}, stream)
 
 
 def _existing(folder: Path) -> bool:
     """Keep previous lane state, including a person's independently saved login."""
-    if not folder.exists() and not folder.is_symlink():
+    if not folder.exists() and not os_compat.is_link(folder):
         return False
     _private_directory(folder)
-    if (folder / "chrome").is_symlink():
+    if os_compat.is_link(folder / "chrome"):
         raise ValueError("The site Chrome profile cannot be a symbolic link.")
     marker = folder / connections.MARKER
-    if marker.is_symlink():
+    if os_compat.is_link(marker):
         raise ValueError("The managed profile marker cannot be a symbolic link.")
     if marker.exists():
         if not connections.managed_profile(str(folder)):
             raise ValueError("The site browser profile has an invalid managed marker.")
-        marker.chmod(0o600)
+        os_compat.chmod(marker, 0o600)
     else:
         _write_marker(folder)
     return True
@@ -132,28 +131,28 @@ def _closed(source: Path) -> None:
         raise _DonorChanged("The source automation browser is open or its ownership is uncertain.")
 
 
-def _walk(descriptor: int, source: Path, destination: Optional[Path] = None, prefix: str = "") -> dict:
-    """Copy/snapshot using directory descriptors, never following profile symlinks."""
+def _walk(directory: os_compat.Directory, source: Path, destination: Optional[Path] = None, prefix: str = "") -> dict:
+    """Copy/snapshot through open directories, never following profile symlinks or junctions."""
     _closed(source)
-    entries = {prefix: _signature(os.fstat(descriptor))}
-    with os.scandir(descriptor) as children:
-        names = sorted(entry.name for entry in children if _retained(entry.name))
+    entries = {prefix: _signature(directory.fstat())}
+    names = sorted(name for name in directory.names() if _retained(name))
     for name in names:
-        info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        info = directory.stat(name)
         relative = prefix + "/" + name
+        if os_compat.is_link(info):
+            continue  # Sockets, pipes, devices, and links carry no saved sign-in.
         if stat.S_ISDIR(info.st_mode):
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+            child = directory.subdirectory(name)
             try:
                 target = destination / name if destination is not None else None
                 if target is not None:
                     target.mkdir(mode=0o700)
                 entries.update(_walk(child, source, target, relative))
             finally:
-                os.close(child)
+                child.close()
         elif stat.S_ISREG(info.st_mode):
-            # Sockets, pipes, devices, and symbolic links carry no saved sign-in.
             _closed(source)
-            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
+            child = directory.open(name, os.O_RDONLY | os_compat.O_NONBLOCK)
             try:
                 before = os.fstat(child)
                 if not stat.S_ISREG(before.st_mode) or _signature(before) != _signature(info):
@@ -173,20 +172,20 @@ def _walk(descriptor: int, source: Path, destination: Optional[Path] = None, pre
 def _seed(source: Path, staging: Path) -> bool:
     if not connections.managed_profile(str(source)):
         return False
-    if source.stat().st_uid != os.getuid():
+    if not os_compat.owned(source, source.stat()):
         return False
     _closed(source)
     chrome = source / "chrome"
-    if not chrome.is_dir() or chrome.is_symlink():
+    if not chrome.is_dir() or os_compat.is_link(chrome):
         return False
     metadata = _metadata_snapshot(source)
-    descriptor = os.open(chrome, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os_compat.Directory(chrome)
     try:
         target = staging / "chrome"
         target.mkdir(mode=0o700)
-        before = _walk(descriptor, source, target)
+        before = _walk(directory, source, target)
         _closed(source)
-        after = _walk(descriptor, source)
+        after = _walk(directory, source)
         if before != after or _signature(chrome.lstat()) != before[""]:
             raise _DonorChanged("The source profile changed during preparation.")
         if metadata != _metadata_snapshot(source):
@@ -200,7 +199,7 @@ def _seed(source: Path, staging: Path) -> bool:
         _closed(source)
         return True
     finally:
-        os.close(descriptor)
+        directory.close()
 
 
 def _metadata_snapshot(source: Path):
@@ -210,9 +209,9 @@ def _metadata_snapshot(source: Path):
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 65536:
+    if not stat.S_ISREG(info.st_mode) or not os_compat.owned(path, info) or info.st_size > 65536:
         return None
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor = os_compat.open_no_follow(path, os.O_RDONLY | os_compat.O_NONBLOCK)
     try:
         before = os.fstat(descriptor)
         if _signature(before) != _signature(info):
@@ -257,7 +256,8 @@ def prepare(lane: str, base: str) -> Dict[str, str]:
                 seeded = False
             _write_marker(staging)
             if not _existing(folder):
-                os.rename(staging, folder)
+                # Windows: an antivirus scan of the files just copied briefly blocks the rename.
+                os_compat.replace(staging, folder)
             if not seeded:
                 logger.info("[lanes] %s has its own browser session; connect this site before applying.", lane)
         finally:

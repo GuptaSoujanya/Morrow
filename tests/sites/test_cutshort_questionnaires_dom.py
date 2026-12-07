@@ -11,6 +11,7 @@ import subprocess
 
 import pytest
 
+from common.connections import chrome_binary
 from cutshort_bot import questionnaires as q
 
 
@@ -25,7 +26,7 @@ const assert = require('node:assert/strict');
 let raw=''; process.stdin.on('data', d => raw += d);
 process.stdin.on('end', async () => {
   const data=JSON.parse(raw);
-  const browser=await chromium.launch({headless:true, executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
+  const browser=await chromium.launch({headless:true, executablePath:process.env.CHROMIUM_PATH});
   try {
     const page=await browser.newPage();
     await page.route('**/*', route => route.abort());
@@ -42,7 +43,7 @@ process.stdin.on('end', async () => {
   } finally { await browser.close(); }
 });
 """
-    result = subprocess.run(["node", "-e", script], cwd=root, input=json.dumps({"conversation": q._CONVERSATION_SCRIPT,
+    result = subprocess.run(["node", "-e", script], cwd=root, env={**os.environ, "CHROMIUM_PATH": os.getenv("CHROMIUM_PATH") or chrome_binary()}, input=json.dumps({"conversation": q._CONVERSATION_SCRIPT,
                             "proof": q._PROOF_SCRIPT}), capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "Cutshort DOM contract passed" in result.stdout

@@ -13,7 +13,6 @@ import hashlib
 import logging
 import os
 import re
-import fcntl
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -21,7 +20,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from common import ai_cli
+from common import ai_cli, os_compat
 from common import interview_course
 from common import persona as persona_module
 from common.profile import ProfileError, extract_resume_text
@@ -285,7 +284,7 @@ def _course_lock(root):
     folder = content_root(root)
     folder.mkdir(parents=True, exist_ok=True)
     with _generation_lock, (folder / '.generation.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        os_compat.lock(lock)
         yield
 
 

@@ -14,13 +14,12 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
 from typing import List, Optional
 
-from . import codex_cli
+from . import codex_cli, os_compat
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,9 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # Installed by the pipeline CLI so its worker threads share a stop request.
 # Dashboard preparation supplies its own event instead.
 shutdown_event = None
+# False keeps the CLI in the caller's process group, for a worker whose whole group the
+# dashboard stops (froned-dashbord/learning_practice.py); True gives each answer its own.
+OWN_PROCESS_GROUP = True
 
 
 class AIError(RuntimeError):
@@ -64,13 +66,16 @@ def team(wanted: Optional[str] = None) -> List[str]:
 
 
 def command_for(cli: str, prompt: str, web: bool = True) -> List[str]:
-    """The command line for one answer; web=False gives the CLI no tools at all."""
+    """The command line for one answer; web=False gives the CLI no tools at all.
+
+    Kiro takes the prompt as an argument; claude reads it on stdin (see ask).
+    """
     if cli == "kiro":
         trust = "--trust-tools=web_search,web_fetch" if web else "--trust-tools="
         return ["kiro-cli", "chat", "--no-interactive", trust, prompt]
     # Web research only (or nothing): no shell, no file edits.
     tools = ["--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch", "WebFetch"] if web else ["--tools", ""]
-    command = ["claude", "-p", prompt] + tools + [
+    command = ["claude", "-p"] + tools + [
         "--permission-mode", "dontAsk",
         # None of the user's MCP servers: they are slow to start and can outlive the answer.
         "--strict-mcp-config",
@@ -97,16 +102,22 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
     with ExitStack() as resources:
         if chosen == 'codex':
             cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix='morrow-codex-'))
-            # An anonymous stdin file keeps resume text off argv and allows cancellable waits.
-            stream = resources.enter_context(tempfile.TemporaryFile(mode='w+', encoding='utf-8'))
-            stream.write(prompt)
-            stream.seek(0)
-            cmd, stdin, env = codex_cli.command(), stream, codex_cli.environment()
+            cmd, env = codex_cli.command(), codex_cli.environment()
         else:
-            cmd, stdin, env, cwd = command_for(chosen, prompt, web), subprocess.DEVNULL, None, None
+            cmd, env, cwd = command_for(chosen, prompt, web), None, None
+        if chosen == 'kiro':
+            stdin = subprocess.DEVNULL
+        else:
+            # An anonymous stdin file keeps the prompt, resume text included, off argv (Windows
+            # allows 32,767 characters of command line, Linux 128 KiB per argument) and allows
+            # cancellable waits.
+            stdin = resources.enter_context(tempfile.TemporaryFile(mode='w+', encoding='utf-8'))
+            stdin.write(prompt)
+            stdin.seek(0)
         try:
-            proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, start_new_session=True, cwd=cwd, env=env)
+            spawn = os_compat.popen_group if OWN_PROCESS_GROUP else subprocess.Popen
+            proc = spawn(os_compat.command(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding='utf-8', cwd=cwd, env=env)
         except OSError as exc:
             raise AIError("%s could not be started: %s" % (chosen, exc)) from exc
         stdout, stderr = _wait_for_answer(proc, chosen, timeout_s, cancel_event)
@@ -150,7 +161,7 @@ def _wait_for_answer(proc, chosen, timeout_s, cancel_event):
 
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os_compat.killpg(proc, os_compat.SIGKILL)
     except OSError:
         proc.kill()
     try:

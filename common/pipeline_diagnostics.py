@@ -12,6 +12,8 @@ from collections import deque
 from contextvars import ContextVar
 from typing import Optional
 
+from . import os_compat
+
 MAX_DETAIL = 1200
 _current = ContextVar("pipeline_diagnostics", default=None)
 _sensitive_name = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie|credential|signature|session[_-]?id", re.I)
@@ -47,7 +49,7 @@ def process_alive(pid: object) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
-        os.kill(pid, 0)
+        os_compat.probe(pid)
     except ProcessLookupError:
         return False
     except PermissionError:

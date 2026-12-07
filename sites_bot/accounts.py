@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 SIGN_IN_WAIT_S = 20.0
 FORM_WAIT_S = 10.0
 # How long a visible window waits for a person to finish a Google sign-in before
-# the email route is tried. scripts/google_login.sh makes this wait unnecessary.
+# the email route is tried. scripts/google_login.py makes this wait unnecessary.
 GOOGLE_HUMAN_WAIT_S = 120.0
 POLL_S = 0.5
 PASSWORD_KEY = "COMPANY_SITE_PASSWORD"
@@ -504,7 +504,7 @@ def google_login(driver: Any, settings: Settings, timeout_s: float) -> Tuple[boo
             path.write_text(datetime.now().strftime("%Y-%m-%d"), encoding="utf-8")
             return False, (
                 "Google refused to sign this browser in to %s (\"couldn't verify this account belongs to you\"); "
-                "no more tries today. Sign in once by hand with scripts/google_login.sh" % settings.google_email
+                "no more tries today. Sign in once by hand with scripts/google_login.py" % settings.google_email
             )
         if settings.headless:
             return False, (

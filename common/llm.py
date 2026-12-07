@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import codex_cli
+from . import codex_cli, os_compat
 from .stance import EMPLOYER_STANCE
 from .models import (
     Answer,
@@ -117,6 +117,8 @@ class LLMClient:
 class ClaudeCLIClient(LLMClient):
     executable = "claude"
     label = "Claude CLI"
+    # The request goes on stdin, not argv: Windows allows 32,767 characters of command line.
+    prompt_on_stdin = True
 
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or Settings()
@@ -126,7 +128,7 @@ class ClaudeCLIClient(LLMClient):
         tool_args: List[str] = []
         if image is not None:
             tool_args = ["--allowedTools=Read", "--add-dir=%s" % image.parent]
-        return ["claude", "-p", request] + tool_args
+        return ["claude", "-p"] + tool_args
 
     def available(self) -> bool:
         """Report whether the claude executable can be found.
@@ -169,8 +171,7 @@ class ClaudeCLIClient(LLMClient):
             "%s\n\nRequired JSON shape:\n%s\n\n"
             "Reply with ONE valid JSON object and nothing else."
         ) % (prompt, schema_hint)
-        # Without a closed stdin the CLI waits 3 seconds for piped input on every call.
-        extra: Dict[str, Any] = {"stdin": subprocess.DEVNULL}
+        extra: Dict[str, Any] = {}
         if image is not None:
             extra["cwd"] = str(image.parent)
         if out_of_quota():
@@ -179,12 +180,16 @@ class ClaudeCLIClient(LLMClient):
             request = full_prompt
             if attempt:
                 request += "\nYour prior reply could not be parsed. Reply with JSON only."
+            # Without a closed stdin the CLI waits 3 seconds for piped input on every call.
+            given = {"input": request} if self.prompt_on_stdin else {"stdin": subprocess.DEVNULL}
             try:
                 completed = subprocess.run(
-                    self._command(request, image),
+                    os_compat.command(self._command(request, image)),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     timeout=self.settings.llm_timeout_s,
+                    **given,
                     **extra,
                 )
             except subprocess.TimeoutExpired as error:
@@ -235,6 +240,7 @@ class ClaudeCLIClient(LLMClient):
 class KiroCLIClient(ClaudeCLIClient):
     executable = "kiro-cli"
     label = "Kiro CLI"
+    prompt_on_stdin = False
 
     def _command(self, request: str, image: Optional[Path]) -> List[str]:
         # No tools for text-only calls; only file reading when a screenshot is attached.
@@ -262,7 +268,8 @@ class CodexCLIClient(LLMClient):
         # Keep resume text off argv, and the checkout (including .env) out of the working directory.
         try:
             with tempfile.TemporaryDirectory(prefix="morrow-codex-") as cwd:
-                result = subprocess.run(codex_cli.command(self.settings.llm_model), input=request, text=True,
+                result = subprocess.run(os_compat.command(codex_cli.command(self.settings.llm_model)), input=request,
+                                        text=True, encoding="utf-8",
                                         capture_output=True, cwd=cwd, env=codex_cli.environment(),
                                         timeout=self.settings.llm_timeout_s)
         except (OSError, subprocess.TimeoutExpired) as error:

@@ -347,6 +347,9 @@ def test_claude_gets_only_the_browser_tools_and_the_password_as_a_secret(claude,
     assert PASSWORD not in " ".join(command)
     assert call.kwargs["start_new_session"] is True
     workdir = call.kwargs["cwd"]
+    # The task, facts included, goes on stdin: it is longer than a Windows command line allows.
+    assert call.kwargs["stdin"].name == os.path.join(workdir, "task.md")
+    assert "The facts:" not in " ".join(command)
     config = json.load(open(os.path.join(workdir, "mcp.json")))
     args = config["mcpServers"]["browser"]["args"]
     assert config["mcpServers"]["browser"]["command"] == "npx"

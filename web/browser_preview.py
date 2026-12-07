@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor, wait
 import datetime as dt
-import fcntl
 import hashlib
 import json
 import math
@@ -20,6 +19,7 @@ import uuid
 
 import websocket
 
+from common import os_compat
 from common.browser_preview import (MANIFEST_NAME, MAX_MANIFESTS, browser_instance,
                                     endpoint_parts, open_private_directory, remaining, request_json)
 
@@ -49,13 +49,14 @@ class BrowserInputError(ValueError):
 
 def _assistance(directory, entry):
     result = dict(enabled=False, reason="The agent is working. Controls are available only when it asks for sign-in help.")
-    descriptor = None
+    opened = None
     try:
-        descriptor = open_private_directory(directory)
-        fd = os.open(entry["id"] + ".assist", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+        opened = open_private_directory(directory)
+        fd = opened.open(entry["id"] + ".assist", os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096 or info.st_mode & 0o077 or info.st_uid != os.getuid():
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
+                    or not os_compat.private(stream.fileno(), info)):
                 return result
             value = json.loads(stream.read(4097))
         expires = value.get("expires_at")
@@ -69,8 +70,8 @@ def _assistance(directory, entry):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return result
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
+        if opened is not None:
+            opened.close()
 
 
 def _remember_frame(directory, entry, target, viewport, control):
@@ -105,16 +106,16 @@ def _number(value):
 
 def _lock_assistance(directory, entry):
     """Auth teardown waits for this shared lock before automation resumes."""
-    descriptor, fd = None, None
+    opened, fd = None, None
     try:
-        descriptor = open_private_directory(directory)
+        opened = open_private_directory(directory)
         name = entry["id"] + ".assist"
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+        fd = opened.open(name, os.O_RDONLY)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or not os_compat.private(fd, info):
             raise ValueError("Invalid assistance lease")
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        current = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        os_compat.lock(fd, shared=True, blocking=False)
+        current = opened.stat(name)
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise ValueError("Assistance lease changed")
         return fd
@@ -123,8 +124,8 @@ def _lock_assistance(directory, entry):
             os.close(fd)
         raise BrowserInputError(409, "This agent is no longer waiting for sign-in help. Refresh its browser view.") from None
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
+        if opened is not None:
+            opened.close()
 
 
 def validate_input(data):
@@ -238,18 +239,18 @@ class _CDP:
 
 
 def _manifests(directory):
-    descriptor = open_private_directory(directory)
+    opened = open_private_directory(directory)
     entries = []
     try:
-        for name in os.listdir(descriptor)[:MAX_MANIFESTS * 2]:
+        for name in opened.names()[:MAX_MANIFESTS * 2]:
             if not MANIFEST_NAME.fullmatch(name):
                 continue
             try:
-                file_descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+                file_descriptor = opened.open(name, os.O_RDONLY)
                 with os.fdopen(file_descriptor, "rb") as stream:
                     info = os.fstat(stream.fileno())
                     if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
-                            or info.st_mode & 0o077 or info.st_uid != os.getuid()):
+                            or not os_compat.private(stream.fileno(), info)):
                         continue
                     value = json.loads(stream.read(4097))
                 if not isinstance(value, dict) or value.get("version") != 1 or value.get("id") != name[:-5]:
@@ -264,7 +265,7 @@ def _manifests(directory):
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
     finally:
-        os.close(descriptor)
+        opened.close()
     return [value for _, value in sorted(entries, key=lambda item: item[0], reverse=True)[:MAX_MANIFESTS]]
 
 

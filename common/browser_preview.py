@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import http.client
 import ipaddress
 import json
@@ -15,6 +14,8 @@ import stat
 import time
 from urllib.parse import urlsplit
 import uuid
+
+from common import os_compat
 
 ENV_NAME = "MORROW_BROWSER_PREVIEW_DIR"
 MAX_MANIFESTS = 32
@@ -92,22 +93,18 @@ def browser_instance(version, endpoint: str) -> str:
     return identifier
 
 
-def open_private_directory(directory) -> int:
-    descriptor = os.open(os.fspath(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    info = os.fstat(descriptor)
-    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
-        os.close(descriptor)
+def open_private_directory(directory) -> os_compat.Directory:
+    opened = os_compat.Directory(directory)
+    if not opened.private():
+        opened.close()
         raise ValueError("Browser preview directory must be private")
-    return descriptor
+    return opened
 
 
 def _remove(directory: Path, name: str) -> None:
     try:
-        descriptor = open_private_directory(directory)
-        try:
-            os.unlink(name, dir_fd=descriptor)
-        finally:
-            os.close(descriptor)
+        with open_private_directory(directory) as opened:
+            opened.unlink(name)
     except (OSError, ValueError):
         pass
 
@@ -135,25 +132,24 @@ def register(driver) -> None:
         label = {"chrome": "Chrome", "msedge": "Edge", "MicrosoftEdge": "Edge"}.get(capabilities.get("browserName"), "Browser")
         value = dict(version=1, id=identifier, label=label, endpoint=endpoint,
                      browser_instance=instance, registered_at=time.time())
-        descriptor = open_private_directory(directory)
+        opened = open_private_directory(directory)
         temporary, name = "." + identifier + ".tmp", identifier + ".json"
         try:
-            file_descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                      0o600, dir_fd=descriptor)
+            file_descriptor = opened.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(file_descriptor, "w", encoding="utf-8") as stream:
                 json.dump(value, stream)
-            os.replace(temporary, name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+            opened.replace(temporary, name)
             # Browser retries must not grow a run's registry without bound.
-            entries = [(os.stat(item, dir_fd=descriptor, follow_symlinks=False).st_mtime, item)
-                       for item in os.listdir(descriptor) if MANIFEST_NAME.fullmatch(item)]
+            entries = [(opened.stat(item).st_mtime, item)
+                       for item in opened.names() if MANIFEST_NAME.fullmatch(item)]
             for _, old_name in sorted(entries, reverse=True)[MAX_MANIFESTS:]:
-                os.unlink(old_name, dir_fd=descriptor)
+                opened.unlink(old_name)
         finally:
             try:
-                os.unlink(temporary, dir_fd=descriptor)
+                opened.unlink(temporary)
             except FileNotFoundError:
                 pass
-            os.close(descriptor)
+            opened.close()
         if instance:
             setattr(driver, REGISTRATION_ATTRIBUTE,
                     dict(directory=directory, id=identifier, browser_instance=instance))
@@ -178,7 +174,7 @@ def assistance(driver, timeout_s: float = MAX_ASSISTANCE_SECONDS, provider: str 
     finish this context before continuing automation; the control endpoint
     separately validates the lease and current browser identity on every input.
     """
-    descriptor, lease_descriptor, created, enabled, name = None, None, False, False, ""
+    opened, lease_descriptor, created, enabled, name = None, None, False, False, ""
     try:
         try:
             if os.getenv("MORROW_BROWSER_INTERACTIVE", "").strip().lower() != "true" or provider != "naukri":
@@ -194,12 +190,12 @@ def assistance(driver, timeout_s: float = MAX_ASSISTANCE_SECONDS, provider: str 
             if (not isinstance(identifier, str) or not MANIFEST_NAME.fullmatch(identifier + ".json")
                     or not isinstance(instance, str) or str(uuid.UUID(instance)) != instance):
                 raise ValueError("Browser registration is unavailable")
-            descriptor = open_private_directory(registered["directory"])
-            file_descriptor = os.open(identifier + ".json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+            opened = open_private_directory(registered["directory"])
+            file_descriptor = opened.open(identifier + ".json", os.O_RDONLY)
             with os.fdopen(file_descriptor, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_size > 4096
-                        or info.st_mode & 0o077 or info.st_uid != os.getuid()):
+                        or not os_compat.private(stream.fileno(), info)):
                     raise ValueError("Browser registration must be private")
                 manifest = json.loads(stream.read(4097))
             if (not isinstance(manifest, dict) or manifest.get("version") != 1
@@ -209,37 +205,36 @@ def assistance(driver, timeout_s: float = MAX_ASSISTANCE_SECONDS, provider: str 
             name = identifier + ".assist"
             temporary = "." + identifier + ".assist-" + uuid.uuid4().hex + ".tmp"
             try:
-                output = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 0o600, dir_fd=descriptor)
+                output = opened.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(output, "w", encoding="utf-8") as stream:
                     lease_descriptor = os.dup(stream.fileno())
                     json.dump(dict(version=1, provider=provider, browser_instance=instance,
                                    expires_at=time.time() + timeout_s), stream)
                 # Linking the completed temporary file makes publication atomic
                 # and refuses any existing lease or symlink at the destination.
-                os.link(temporary, name, src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
+                opened.link(temporary, name)
                 created = enabled = True
             finally:
                 try:
-                    os.unlink(temporary, dir_fd=descriptor)
+                    opened.unlink(temporary)
                 except FileNotFoundError:
                     pass
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             logger.debug("Interactive assistance is unavailable for this browser.")
         yield enabled
     finally:
-        if descriptor is not None:
+        if opened is not None:
             try:
                 if created:
                     # The controller holds a shared lock while sending input.
                     # Wait for it before revoking the lease and resuming the
                     # agent, so human input and automation cannot overlap.
-                    fcntl.flock(lease_descriptor, fcntl.LOCK_EX)
+                    os_compat.lock(lease_descriptor)
                     try:
-                        os.unlink(name, dir_fd=descriptor)
+                        opened.unlink(name)
                     except FileNotFoundError:
                         pass
             finally:
-                os.close(descriptor)
+                opened.close()
                 if lease_descriptor is not None:
                     os.close(lease_descriptor)

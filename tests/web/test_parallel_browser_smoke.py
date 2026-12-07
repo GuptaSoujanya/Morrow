@@ -44,7 +44,7 @@ def test_three_real_chrome_instances_keep_independent_cookies_tabs_and_lifetimes
 
     def launch(base):
         options = browser._chrome_options(Settings(headless=True), str(base / "chrome"))
-        options.binary_location = os.environ.get("MORROW_PREVIEW_SMOKE_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        options.binary_location = os.environ.get("MORROW_PREVIEW_SMOKE_CHROME") or connections.chrome_binary()
         options.add_argument("--disable-background-networking")
         options.add_argument("--no-first-run")
         return webdriver.Chrome(service=Service(os.environ["MORROW_PREVIEW_SMOKE_CHROMEDRIVER"]), options=options)

@@ -9,6 +9,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 
 from common.browser import _chrome_options, _register_preview
+from common.connections import chrome_binary
 from common.models import Settings
 from web.browser_preview import inventory, snapshot
 
@@ -37,8 +38,7 @@ def test_real_headless_browser_preview_without_activation(tmp_path, monkeypatch)
     server = ThreadingHTTPServer(('127.0.0.1', 0), FixturePage)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     options = _chrome_options(Settings(headless=True), str(tmp_path / 'profile'))
-    options.binary_location = os.environ.get('MORROW_PREVIEW_SMOKE_CHROME',
-                                            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    options.binary_location = os.environ.get('MORROW_PREVIEW_SMOKE_CHROME') or chrome_binary()
     options.add_argument('--disable-background-networking')
     options.add_argument('--no-first-run')
     driver = helper = None

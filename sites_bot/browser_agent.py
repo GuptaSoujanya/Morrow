@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from common.models import ApplyStatus, JobPosting, Profile, Settings
-from common import paths
+from common import os_compat, paths
 from common.stance import EMPLOYER_STANCE
 
 logger = logging.getLogger(__name__)
@@ -350,9 +350,12 @@ def mcp_config(settings: Settings, endpoint: str, workdir: Path, secrets: Option
     return {"mcpServers": {SERVER: {"command": parts[0], "args": args}}}
 
 
-def claude_command(settings: Settings, prompt: str, config_path: Path, system: str = "") -> List[str]:
+def claude_command(settings: Settings, config_path: Path, system: Optional[Path] = None) -> List[str]:
+    """The agent's command line. The task goes on stdin and the system prompt in a file: with the
+    candidate's facts they run to about 100,000 characters, three times what a Windows command
+    line holds and close to Linux's 128 KiB for one argument."""
     command = [
-        "claude", "-p", prompt,
+        "claude", "-p",
         "--mcp-config", str(config_path),
         "--strict-mcp-config",
         # The browser tools are all it gets: no shell, no file edits, no web fetch.
@@ -371,9 +374,9 @@ def claude_command(settings: Settings, prompt: str, config_path: Path, system: s
     # Omit the flag entirely: passing 0 to Claude would impose a zero budget.
     if settings.browser_agent_budget_usd != 0:
         command += ["--max-budget-usd", "%g" % settings.browser_agent_budget_usd]
-    if system:
+    if system is not None:
         # The agent's role and standing instructions, kept apart from the task itself.
-        command += ["--append-system-prompt", system]
+        command += ["--append-system-prompt-file", str(system)]
     if settings.browser_agent_model:
         command += ["--model", settings.browser_agent_model]
     return command
@@ -394,9 +397,9 @@ def keep_awake(command: List[str]) -> List[str]:
 
 def _stop(process: subprocess.Popen) -> None:
     """Stop claude and the MCP server it started; they share a process group."""
-    for sig, wait_s in ((signal.SIGTERM, STOP_GRACE_S), (signal.SIGKILL, None)):
+    for sig, wait_s in ((signal.SIGTERM, STOP_GRACE_S), (os_compat.SIGKILL, None)):
         try:
-            os.killpg(process.pid, sig)
+            os_compat.killpg(process, sig)
         except (ProcessLookupError, PermissionError):
             return
         try:
@@ -492,15 +495,17 @@ def run_agent(
     if system:
         (workdir / "system.md").write_text(system, encoding="utf-8")
     try:
-        process = subprocess.Popen(
-            keep_awake(claude_command(settings, prompt, config_path, system)),
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        with (workdir / "task.md").open("rb") as task:
+            process = os_compat.popen_group(
+                os_compat.command(keep_awake(claude_command(settings, config_path,
+                                                            workdir / "system.md" if system else None))),
+                cwd=str(workdir),
+                stdin=task,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
         try:
             out, err = process.communicate(timeout=settings.browser_agent_timeout_s)
         except subprocess.TimeoutExpired:

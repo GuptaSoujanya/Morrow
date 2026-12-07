@@ -1,5 +1,4 @@
 """Remote input uses only synthetic DevTools and private temporary leases."""
-import fcntl
 import json
 import os
 import threading
@@ -8,6 +7,7 @@ import uuid
 
 import pytest
 
+from common import os_compat
 from test_browser_preview import devtools, register
 from web import browser_preview as preview
 
@@ -163,9 +163,13 @@ def test_auth_cannot_resume_until_inflight_input_releases_the_lease(tmp_path, mo
         try: preview.control(tmp_path, data)
         except Exception as error: errors.append(error)
     def teardown():
-        with lease.open() as stream:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        # As the agent does: a no-follow open, which Windows shares for deletion too.
+        descriptor = os_compat.open_no_follow(lease, os.O_RDONLY)
+        try:
+            os_compat.lock(descriptor)
             lease.unlink(); resumed.set()
+        finally:
+            os.close(descriptor)
     worker = threading.Thread(target=operate); worker.start()
     assert entered.wait(1)
     waiter = threading.Thread(target=teardown); waiter.start()

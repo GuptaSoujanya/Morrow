@@ -12,7 +12,6 @@ import mimetypes
 import os
 import secrets
 import sqlite3
-import subprocess
 import time
 from dataclasses import replace
 from http import HTTPStatus
@@ -21,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, quote
+
+from common import os_compat
 
 from . import state, waiting
 from .state import Command
@@ -119,7 +120,7 @@ ACTIONS: Dict[str, Callable[[Dict[str, Any], bool], Command]] = {
     "linkedin_install": lambda o, save: state.script("Turn on the LinkedIn schedule", "install_linkedin_poster.sh"),
     "resume": _resume,
     "report": lambda o, save: state.report_command(day=_text(o, "day")),
-    "google": lambda o, save: state.script("Sign in to Google", "google_login.sh"),
+    "google": lambda o, save: state.py("Sign in to Google", "scripts/google_login.py"),
     "install": lambda o, save: state.py("Install requirements", "-m", "pip", "install", "-r", "requirements.txt"),
     "tests": lambda o, save: state.py("Run the tests", "-m", "pytest", "-q"),
 }
@@ -375,8 +376,8 @@ def inside(root: Path, relative: str) -> Optional[Path]:
 
 
 def open_outside(target: str) -> None:
-    """Open a folder in Finder, a file in its app, or a link in the browser."""
-    subprocess.Popen(["open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """Open a folder in Finder or Explorer, a file in its app, or a link in the browser."""
+    os_compat.open_path(target)
 
 
 # --- the server -------------------------------------------------------------------------------------

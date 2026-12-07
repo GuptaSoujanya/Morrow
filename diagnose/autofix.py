@@ -26,7 +26,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -34,7 +33,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from common import config, paths
+from common import config, os_compat, paths
 from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, configure_logging
 from common.shared_files import atomic_write_text, locked_file
 from diagnose.trail import Trail
@@ -499,14 +498,14 @@ def run_cli(cli: str, prompt: str, repo: Path, timeout_s: int, log_path: Path,
         if runner is not None:
             code, out, err = runner(command, repo, timeout_s)
         else:
-            proc = subprocess.Popen(command, cwd=str(repo), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+            proc = os_compat.popen_group(command, cwd=str(repo), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
             try:
                 out, err = proc.communicate(timeout=timeout_s)
                 code = proc.returncode
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os_compat.killpg(proc, os_compat.SIGKILL)
                 except OSError:
                     proc.kill()
                 out, err = proc.communicate()

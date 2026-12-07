@@ -2159,11 +2159,9 @@ def test_the_cli_client_lets_the_model_read_only_the_screenshot(monkeypatch, tmp
     reply = llm.ClaudeCLIClient(Settings()).complete_json_with_image("Which control?", "{}", shot)
 
     assert reply == {"action": "stop"}
-    assert seen["command"][:2] == ["claude", "-p"]
-    assert seen["command"][2].startswith("First use the Read tool to look at the image %s" % shot.resolve())
-    assert seen["command"][3:] == ["--allowedTools=Read", "--add-dir=%s" % shot.parent.resolve()]
+    assert seen["command"] == ["claude", "-p", "--allowedTools=Read", "--add-dir=%s" % shot.parent.resolve()]
+    assert seen["input"].startswith("First use the Read tool to look at the image %s" % shot.resolve())
     assert seen["cwd"] == str(shot.parent.resolve())
-    assert seen["stdin"] is llm.subprocess.DEVNULL
 
 
 def test_an_optional_checkbox_is_left_alone_without_asking_anyone(tmp_path):

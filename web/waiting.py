@@ -16,13 +16,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlsplit
 
+from common import os_compat
 from common.models import ApplyStatus, JobPosting
 
 from . import state
@@ -181,7 +181,7 @@ def _pid_alive(pid: Any) -> bool:
     if number <= 0:
         return False
     try:
-        os.kill(number, 0)
+        os_compat.probe(number)
     except ProcessLookupError:
         return False
     except PermissionError:

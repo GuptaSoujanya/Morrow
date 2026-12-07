@@ -481,13 +481,33 @@ def test_cli_commands(monkeypatch):
     assert ai_cli.chosen_cli("kiro") == "kiro"
     assert ai_cli.command_for("kiro", "hi")[:3] == ["kiro-cli", "chat", "--no-interactive"]
     claude = ai_cli.command_for("claude", "hi")
-    assert claude[:3] == ["claude", "-p", "hi"] and "WebSearch,WebFetch" in claude
+    assert claude[:2] == ["claude", "-p"] and "hi" not in claude and "WebSearch,WebFetch" in claude
     offline = ai_cli.command_for("claude", "hi", web=False)
     assert offline[offline.index("--tools") + 1] == "" and "WebSearch" not in offline
     assert "--trust-tools=" in ai_cli.command_for("kiro", "hi", web=False)
     monkeypatch.setattr(ai_cli.shutil, "which", lambda name: None)
     with pytest.raises(ai_cli.AIError):
         ai_cli.ask("hi")
+
+
+def test_claude_reads_the_prompt_on_stdin_never_from_argv(monkeypatch):
+    seen = {}
+
+    class Answer:
+        returncode = 0
+
+        def __init__(self, argv, stdin=None, **kwargs):
+            seen["argv"], seen["prompt"] = argv, stdin.read()
+
+        def communicate(self, timeout=None):
+            return "answer", ""
+
+    monkeypatch.setattr(ai_cli.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(ai_cli.subprocess, "Popen", Answer)
+    monkeypatch.setattr(ai_cli, "shutdown_event", None)
+    assert ai_cli.ask("Résumé: ₹ 20 LPA", cli="claude") == "answer"
+    assert seen["prompt"] == "Résumé: ₹ 20 LPA" and seen["argv"][:2] == ["claude", "-p"]
+    assert not any("Résumé" in argument for argument in seen["argv"])
 
 
 def test_checkpoint_links_profiles_and_jobs(tmp_path):

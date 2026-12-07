@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from common.shared_files import atomic_write_text, locked_file
+from common import os_compat
 from common.connections import chrome_binary
 
 
@@ -29,7 +30,7 @@ def configure(root, provider):
             lines.append("CHROMEDRIVER='" + driver.replace("'", "\\'") + "'")
         lines.extend(['LLM_BACKEND=' + provider + '-cli', 'PIPELINE_AI_CLI=' + provider])
         atomic_write_text(target, '\n'.join(lines) + '\n')
-        target.chmod(0o600)
+        os_compat.chmod(target, 0o600)
 
 
 if __name__ == '__main__':

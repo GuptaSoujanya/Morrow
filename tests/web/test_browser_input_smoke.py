@@ -10,6 +10,7 @@ from selenium.webdriver.chrome.service import Service
 
 from common.browser import _chrome_options, _register_preview
 from common.browser_preview import assistance
+from common.connections import chrome_binary
 from common.models import Settings
 from web.browser_preview import BrowserInputError, control, snapshot
 
@@ -34,7 +35,7 @@ input{top:40px;width:300px;height:50px}button{top:110px;width:200px;height:50px}
     server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     options = _chrome_options(Settings(headless=True), str(tmp_path / "temporary-profile"))
-    options.binary_location = os.environ.get("MORROW_PREVIEW_SMOKE_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    options.binary_location = os.environ.get("MORROW_PREVIEW_SMOKE_CHROME") or chrome_binary()
     options.add_argument("--disable-background-networking")
     options.add_argument("--no-first-run")
     driver = None

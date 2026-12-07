@@ -12,10 +12,13 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
+
+from . import os_compat
 
 
 MARKER = ".morrow-managed.json"
@@ -62,16 +65,16 @@ def account_hint(value) -> str:
 
 
 def private_dir(path: Path) -> None:
-    if path.is_symlink():
+    if os_compat.is_link(path):
         raise ValueError("Automation profiles cannot be symbolic links.")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.chmod(0o700)
+    os_compat.chmod(path, 0o700)
 
 
 def read_metadata(base: Path) -> dict:
     path = base / METADATA
     try:
-        if path.is_symlink() or path.stat().st_size > 65536:
+        if os_compat.is_link(path) or path.stat().st_size > 65536:
             return {}
         value = json.loads(path.read_text())
         return value if isinstance(value, dict) else {}
@@ -85,8 +88,8 @@ def write_metadata(base: Path, value: dict) -> None:
     try:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(value, stream)
-        os.chmod(name, 0o600)
-        os.replace(name, base / METADATA)
+        os_compat.chmod(name, 0o600)
+        os_compat.replace(name, base / METADATA)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -95,12 +98,12 @@ def write_metadata(base: Path, value: dict) -> None:
 def mark_managed(base: Path) -> None:
     private_dir(base)
     marker = base / MARKER
-    if marker.is_symlink():
+    if os_compat.is_link(marker):
         raise ValueError("The managed profile marker cannot be a symbolic link.")
     descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         json.dump({"version": 1, "session_only": True}, stream)
-    marker.chmod(0o600)
+    os_compat.chmod(marker, 0o600)
 
 
 def managed_profile(base: str) -> bool:
@@ -108,7 +111,7 @@ def managed_profile(base: str) -> bool:
         return False
     marker = Path(base) / MARKER
     try:
-        return (not marker.is_symlink() and marker.stat().st_size < 1024
+        return (not os_compat.is_link(marker) and marker.stat().st_size < 1024
                 and json.loads(marker.read_text()).get("session_only") is True)
     except (OSError, ValueError, AttributeError):
         return False
@@ -149,8 +152,13 @@ def profile_locked(base: Path) -> bool:
     and cookie can survive a crash, so their existence alone does not prove a
     browser is running. Never remove these files ourselves: Chrome performs its
     own singleton checks and recovery when it starts.
+
+    On Windows a running Chrome holds the profile's ``lockfile`` open without
+    sharing it, so it is in use exactly when that file exists and cannot be opened.
     """
     profile = base / "chrome"
+    if os_compat.WINDOWS:
+        return _windows_profile_locked(profile / "lockfile")
     present = False
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
         try:
@@ -182,10 +190,28 @@ def profile_locked(base: Path) -> bool:
         return True  # Includes live inaccessible PIDs, foreign hosts and old locks.
 
 
+def _windows_profile_locked(lock: Path) -> bool:
+    try:
+        descriptor = os.open(lock, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # A sharing violation is a running Chrome; anything else is not evidence it is free.
+    os.close(descriptor)
+    return False
+
+
 def chrome_binary() -> str:
-    configured = os.getenv("CHROME_BINARY", "")
-    candidates = [configured, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                  shutil.which("google-chrome"), shutil.which("chromium"), shutil.which("chromium-browser")]
+    """CHROME_BINARY, else Google Chrome (or Chromium) where this system installs it, else on PATH."""
+    candidates = [os.getenv("CHROME_BINARY", "")]
+    if sys.platform == "darwin":
+        candidates += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                       "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+    elif os_compat.WINDOWS:
+        candidates += [str(Path(root, "Google", "Chrome", "Application", "chrome.exe"))
+                       for root in (os.getenv("PROGRAMFILES"), os.getenv("PROGRAMFILES(X86)"), os.getenv("LOCALAPPDATA"))
+                       if root]
+    candidates += [shutil.which(name) for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")]
     return next((str(path) for path in candidates if path and Path(path).is_file()), "")
 
 

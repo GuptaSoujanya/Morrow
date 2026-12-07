@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from common.models import ApplyStatus, Settings
 from common.report import OUTCOMES, course_modules as plan_order
-from common import paths
+from common import os_compat, paths
 
 APPLY = Path(__file__).resolve().parent.parent
 COURSE = APPLY / paths.course_dir()
@@ -52,7 +52,7 @@ class Command:
         """The command as you would type it in apply/."""
         args = list(self.argv)
         if args and args[0] == PYTHON:
-            args[0] = "venv/bin/python"
+            args[0] = str(os_compat.venv_python("."))
         environment = [f"{name}={shlex.quote(value)}" for name, value in self.env]
         return " ".join([*environment, *(shlex.quote(a) for a in args)])
 
