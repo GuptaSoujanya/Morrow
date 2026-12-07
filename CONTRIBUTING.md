@@ -1,6 +1,7 @@
 # Contributing to Morrow
 
-Run `bash setup.sh --no-start` from the repository root. Keep personal profiles,
+Run `bash setup.sh --no-start` from the repository root (on Windows, the steps in
+[On Windows](README.md#on-windows)). Keep personal profiles,
 resumes, answer banks, browser sessions, `.env`, and logs out of commits and issue
 attachments. Use synthetic details in tests and screenshots.
 

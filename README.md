@@ -4,9 +4,9 @@
 
 ### Your career workspace that studies with you, tailors your resume and applies for you, all on your own computer
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-7C5CFF?style=for-the-badge&logo=github)](https://github.com/GuptaSoujanya/Morrow/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-7C5CFF?style=for-the-badge&logo=github)](https://github.com/GuptaSoujanya/Morrow/releases/tag/v1.1.0)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
-[![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux-111?style=for-the-badge&logo=apple)](#-quick-start)
+[![Platform](https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-111?style=for-the-badge)](#-quick-start)
 [![Tests](https://img.shields.io/badge/Tests-1702%20passing-39D353?style=for-the-badge&logo=pytest&logoColor=white)](#-verify-it-works)
 [![License](https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge)](LICENSE)
 
@@ -70,6 +70,8 @@ cd Morrow
 bash setup.sh
 ```
 
+`setup.sh` covers macOS and Linux, on Intel/AMD (x86-64) and ARM. On Windows, see [On Windows](#on-windows).
+
 That's it. `setup.sh` does the following, in order:
 
 | Step | What happens |
@@ -106,6 +108,39 @@ scripts/morrow install && morrow start
 ```
 
 </details>
+
+### On Windows
+
+Windows 10 and 11, on x64 and ARM64, run Morrow natively (WSL2 also works, with `setup.sh` above).
+There is no Windows installer yet, so install these first: [Python 3.12](https://www.python.org/downloads/windows/),
+[Node.js 22.19+](https://nodejs.org/), [Git](https://git-scm.com/download/win), [Google Chrome](https://www.google.com/chrome/),
+[Poppler](https://github.com/oschwartz10612/poppler-windows/releases) (its `bin` folder on `PATH`, for `pdftotext`)
+and Claude Code (`irm https://claude.ai/install.ps1 | iex`). Then, in PowerShell:
+
+```powershell
+git clone --recurse-submodules https://github.com/GuptaSoujanya/Morrow.git
+cd Morrow
+py -3.12 -m venv venv
+venv\Scripts\python -m pip install --require-hashes -r requirements.lock
+npm --prefix froned-dashbord ci
+claude auth login
+venv\Scripts\python scripts\setup_defaults.py claude
+setx PYTHONUTF8 1                  # UTF-8 for bots you start by hand (new terminals)
+scripts\morrow.cmd install         # puts morrow.cmd in %USERPROFILE%\.local\bin
+scripts\morrow.cmd start
+```
+
+Then open **http://127.0.0.1:8100/#/onboarding**. Once `%USERPROFILE%\.local\bin` is on your `PATH`,
+`morrow start`, `stop`, `status` and `logs` work from any folder. The dashboard's profile and LinkedIn
+schedules use Task Scheduler. What stays macOS/Linux only:
+
+- the DSA code runner, which needs the macOS or Linux sandbox and stays off rather than run code openly;
+- `scripts/apply_scheduler.sh`, the continuous apply loop;
+- keeping the computer awake during a long browser-agent run (a Mac does this with `caffeinate`), so set
+  Windows not to sleep while a run is going.
+
+Windows support is new in v1.1.0 and has been tested with Windows simulated, not yet end to end on a
+Windows PC. If something fails, please open an issue with the output of `morrow logs`.
 
 ### Day to day
 
@@ -359,21 +394,21 @@ Each site runs in its own process with its own Chrome profile. You can also run 
 
 | Tool | Why |
 |---|---|
-| **macOS** (Linux works for the bots) | launchd schedules are macOS-only |
+| **macOS, Linux or Windows 10/11** (x86-64 or ARM) | the schedules use launchd on macOS, systemd user timers on Linux, Task Scheduler on Windows |
 | **Python 3.11+**, **Node 22.19+** | the bots and the dashboard |
 | **Google Chrome** | every bot drives a real browser |
 | **Claude Code** or **Kiro CLI**, signed in | ranking, answers, briefings, writing (no API key needed) |
 | **tectonic** *(optional)* | compiling and tailoring a LaTeX resume |
 | **Docker** *(optional)* | one container per site |
 
-`setup.sh` installs the required ones for you.
+`setup.sh` installs the required ones for you on macOS and Linux; on Windows, see [On Windows](#on-windows).
 
 ---
 
 ## ✅ Verify it works
 
 ```bash
-venv/bin/python -m pytest -q tests   # ~2 minutes
+venv/bin/python -m pytest -q tests   # ~4 minutes (venv\Scripts\python on Windows)
 python3 -m pipeline status           # today's progress (read-only)
 morrow status                        # is the dashboard up?
 ```

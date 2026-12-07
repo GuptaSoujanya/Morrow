@@ -51,7 +51,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | | A saved research library: every briefing, paper list, news brief, company note and study file, searchable, with a reader that marks what you read | dashboard **Learning > Library** |
 | | The PrepForge interview course (5 tracks, 43 chapters) as a docsify site with search, served by the dashboard or on its own | `database/course/`, `python3 database/course/serve.py` |
 | **Profile** | One profile plan made from your resume and held to a recruiter's rubric; written to Naukri, LinkedIn, Hirist, Instahyre, Cutshort and Wellfound; every planned value verified on the reloaded page and repaired when it did not land | `naukri_bot.update_profile --review`, `<board>_bot.update_profile`, `common.profile_plan`, `common.profile_record` |
-| | Keep the Naukri profile "recently updated" three times a day; re-upload the resume when it changes | `naukri_bot.update_profile --if-due`, launchd |
+| | Keep the Naukri profile "recently updated" three times a day; re-upload the resume when it changes | `naukri_bot.update_profile --if-due`, a schedule |
 | **Resume** | LaTeX resume compiled to PDF; tailored per application (skills reordered, bullets reordered, summary rewritten, nothing added); uploaded to the profile and restored after the run | `common.resume`, `TAILOR_RESUME=true` |
 | **Apply** | Naukri: resume-derived keyword searches plus the recommended feed, scored by an LLM against your resume and posting age, applied in that order until the 50/day quota is spent; Early Access interest for free | `python3 -m naukri_bot` |
 | | Hirist, Instahyre, Cutshort, Wellfound: the same loop on each board's feed and search | `python3 -m <board>_bot`, `sites_bot.platforms` |
@@ -75,9 +75,9 @@ Every feature, command and setting in detail. For the short version, see the [RE
 
 | | Needed for |
 |---|---|
-| **macOS** | Everything is tested on macOS. Linux works for the bots and Docker; the launchd schedules are macOS only. |
+| **macOS, Linux or Windows 10/11** (x86-64 or ARM) | Everything is tested on macOS. Linux and Windows run the bots, the dashboard and the two schedules; see [Known limits](#known-limits) for what stays macOS/Linux only. |
 | **Python 3.11+** (3.12 tested) | all bots |
-| **zsh** | the `morrow` launcher |
+| **zsh** (macOS, Linux) | the `morrow` launcher; Windows uses `scripts\morrow.cmd` |
 | **Google Chrome** | all bots (ChromeDriver is fetched by `webdriver-manager`; Edge also works) |
 | **Node 22.19+** | the dashboard (`npm start`) and the browser agent (`npx @playwright/mcp`) |
 | **`claude` CLI** signed in | the default LLM backend (no API key needed); briefings, profile agent, browser agent, LinkedIn writer. `kiro-cli` is optional and used alongside it. |
@@ -97,6 +97,8 @@ git clone --recurse-submodules https://github.com/GuptaSoujanya/Morrow.git
 cd Morrow
 bash setup.sh
 ```
+
+On Windows there is no installer yet: follow [On Windows](README.md#on-windows) in the README.
 
 `setup.sh` installs the system tools Morrow needs (Python 3.11+, Node.js, Poppler, Chrome), creates
 `venv/`, installs the locked Python and dashboard packages, signs you in to Claude Code or Kiro CLI,
@@ -188,7 +190,7 @@ manually started server with Ctrl+C in its terminal; the launcher manages only i
 | **My profile & files** (`#/files`) | Structured editor for `profile.yaml`, source editor for every input file, the agent answer sheet, Preferences with masked secrets. Saves are revision-checked and backed up to `user/inputs/backups/`. |
 | **Connections** (`#/connections`) | Per site (Naukri, LinkedIn, Hirist, Instahyre, Cutshort, Wellfound, Google): Open sign-in, Check sign-in, Close, Change account, Disconnect. Also **Your private data repo → Connect repo**, which runs `scripts/setup_user.sh` with your `gh` login. |
 | **Bot controls** (`#/naukri`, `#/boards`, `#/sites`, `#/profile`, `#/linkedin`, `#/linkedin-profile`, `#/outreach`, `#/resume`) | The options form for each agent |
-| **Schedules** (on Bot Crew, Naukri and LinkedIn pages) | Enable or disable the two launchd jobs (profile refresh, LinkedIn post). macOS only. |
+| **Schedules** (on Bot Crew, Naukri and LinkedIn pages) | Turn the two schedules (profile refresh, LinkedIn post) on or off and check them: launchd on macOS, a systemd user timer on Linux, Task Scheduler on Windows. |
 | **Preferences** (`#/setup`) | The `.env` editor with search and masked secrets; your private data repo's status and sync; **Run checks** (the test suite) and **Install requirements**; a link to the raw settings file |
 | **Setup checklist** (`#/onboarding`) | Profile details, resume (a saved PDF or an upload of up to 20 pages with selectable text), the accounts you use, the sign-in check and the private data repo |
 | **Plans & billing, My account, Administration** (`#/plans`, `#/account`, `#/admin`) | Accounts mode only, see [Accounts mode and the account API](#accounts-mode-and-the-account-api) |
@@ -399,7 +401,8 @@ browser agent; `--dry-run` signs in, opens the profile and stops. It has no `--h
 | `./scripts/linkedin_status.sh` | agent state, today's entry, last log lines |
 | `launchctl bootout gui/$(id -u)/com.naukri-bot.profile-update` | uninstall (same with `linkedin-post`) |
 | `scripts/run_profile_update.sh`, `scripts/run_linkedin_post.sh` | what the agents run; they set `PATH`, `HEADLESS=false`, `BACKGROUND=false` and a random start delay (`MAX_START_DELAY_SECONDS`, 600) |
-| `scripts/google_login.sh [URL ...]` | opens ordinary Chrome on the bot's profile at accounts.google.com, plus any URLs given, so you can sign in by hand; quit with Cmd+Q when done |
+| `python3 froned-dashbord/schedule.py profile\|linkedin enable\|disable\|status` | what the dashboard's Schedules buttons run, on every system. macOS: the launchd installers and status scripts above. Linux: `morrow-profile` / `morrow-linkedin` timers in `~/.config/systemd/user`, every 15 / 30 minutes, catching up after sleep. Windows: the `Morrow\profile` / `Morrow\linkedin` tasks, while you are signed in. Both start `scripts/run_job.py`, which sets what the `run_*.sh` scripts set |
+| `python3 scripts/google_login.py [URL ...]` | opens ordinary Chrome on the bot's profile at accounts.google.com, plus any URLs given, so you can sign in by hand; quit that Chrome window when done |
 
 ### Docker
 
@@ -787,7 +790,7 @@ With `EXTERNAL_APPLY=true` the bot follows Naukri's (or a board's) company-site 
    and the run carries on. LinkedIn and Indeed postings always go to the file.
 
 Sign in to Google once, while no bot is running: `python3 -m sites_bot.external --google-login` (the
-bot types your email, you finish the passkey or prompt) or `scripts/google_login.sh` (plain Chrome on
+bot types your email, you finish the passkey or prompt) or `python3 scripts/google_login.py` (plain Chrome on
 the bot's profile). Work one page by hand with `--url ... --title ... --company ... --dry-run`.
 Company-site applications use no Naukri quota and never count toward `TARGET_APPLICATIONS`.
 
@@ -831,7 +834,7 @@ the script cannot finish goes to the browser agent when `BROWSER_AGENT=true`, ot
 again automatically.
 
 Sign in to each board once in the bot's browser (the run stops with this hint when a board is signed
-out): `scripts/google_login.sh https://www.hirist.tech/ https://www.instahyre.com/login/`, or the
+out): `python3 scripts/google_login.py https://www.hirist.tech/ https://www.instahyre.com/login/`, or the
 dashboard's **Connections** page, or let `--create-profile` sign in or sign up and build the profile.
 What is board-specific lives in that bot's `board.py`: one `Board` record with its feed and search
 addresses, profile page, job-link pattern and the words on its Apply and Applied buttons. A new board is
@@ -1130,7 +1133,7 @@ implement `solve(input)`; C++ reads JSON on stdin and prints JSON (a vendored `n
 the include path). Three actions: run the **samples**, run on your own **stdin**, or **submit** against
 the full test set (up to 24 tests). Drafts autosave per problem and language; submissions and scores go
 to `user/memory/code-practice.json`. Every run happens inside an operating-system sandbox, macOS
-`sandbox-exec` or Linux `bwrap`, with no unsandboxed fallback: no network, a private workspace, 3
+`sandbox-exec` or Linux `bwrap` (Windows has neither, so the runner is off there), with no unsandboxed fallback: no network, a private workspace, 3
 seconds wall time, 15 seconds to compile, 384 MB of memory, 100,000 characters of code, 64 KB of output.
 If the sandbox is missing the runner refuses rather than run your code openly.
 
@@ -1197,7 +1200,7 @@ Cutshort, Wellfound, Google) with **Open sign-in** (a visible window on that sit
 the password, Morrow never does), **Check sign-in** (a read-only check of the saved session; cookie
 values never leave the module), **Close**, **Change account** and **Disconnect** (deletes the session).
 A scope selector switches between the main browser and each board lane. From the command line the
-same windows are `scripts/google_login.sh [URL...]` and `docker/login.sh` for containers. A live run
+same windows are `python3 scripts/google_login.py [URL...]` and `docker/login.sh` for containers. A live run
 needs the profile it uses to be free: "The bot's browser profile is in use" means a sign-in window or
 another run holds it.
 
@@ -1500,7 +1503,7 @@ Morrow/
 ├── .env.example          # every key above, commented; copied to .env by setup_user.sh
 ├── requirements.txt / requirements.lock
 ├── docker-compose.yml, docker/   # one container per site: image, virtual screen, noVNC, login
-├── scripts/              # morrow, setup_user.sh, sync_data.sh, launchd install/run/status, google_login.sh
+├── scripts/              # morrow, morrow.cmd, setup_user.sh, sync_data.sh, launchd install/run/status, run_job.py, google_login.py
 ├── common/               # shared: models, config, paths, profile, persona, onboard, browser, llm, ai_cli,
 │                         #   answers, answer_learning, assist, ledger, resume, report, profile_plan,
 │                         #   profile_record, learning_memory, memory, connections, browser_preview, run
@@ -1580,9 +1583,9 @@ inside `morrow-api/`. The security audit harness in `hunt/` wrote its last dispo
 |---|---|
 | `ModuleNotFoundError` | `pip install -r requirements.lock` inside the venv |
 | Exit code 2, "needs a human" | run again with a visible window (`HEADLESS=false`, `BACKGROUND=false`, no `--headless`) and finish the OTP or code in Chrome |
-| "The bot's browser profile is in use" | another bot run or a `google_login.sh` window holds `user/browser/naukri/chrome`; wait or quit it |
+| "The bot's browser profile is in use" | another bot run or a `google_login.py` window holds `user/browser/naukri/chrome`; wait or quit it |
 | Login failed with a saved session gone | check `NAUKRI_EMAIL` / `NAUKRI_PASSWORD`; sign in via the dashboard's Connections page |
-| A board run stops with "signed out" | `scripts/google_login.sh <board URL>` or `--create-profile` |
+| A board run stops with "signed out" | `python3 scripts/google_login.py <board URL>` or `--create-profile` |
 | No jobs found | broader keywords, no location filter, lower `MIN_SCORE`, larger `MAX_DAYS_OLD` |
 | "Daily quota expired" or "There was an error while processing your request" | Naukri's day is over; the run stops and those jobs are retried next run |
 | launchd job never runs | the checkout is under Desktop/Documents/Downloads; move it or grant access (see `scripts/profile_update_status.sh`) |
@@ -1598,8 +1601,11 @@ inside `morrow-api/`. The security audit harness in `hunt/` wrote its last dispo
 
 - **One person per machine.** The dashboard's accounts mode stores profiles per account, but only the
   workspace owner can run the bots. There is no hosted or per-user runner.
-- **macOS first.** Schedules (launchd), `google_login.sh` and the code sandbox for
-  DSA practice (`sandbox-exec`) are macOS; the Linux sandbox (`bubblewrap`) is untested.
+- **Windows is new.** Since v1.1.0 the bots, the dashboard and the two schedules run on Windows 10/11
+  (x64 and ARM64) as well as macOS and Linux, but Windows has been tested with Windows simulated, not
+  end to end on a Windows PC. Still macOS/Linux only: the DSA code sandbox (`sandbox-exec`; the Linux
+  `bubblewrap` one is untested), `scripts/apply_scheduler.sh`, and keeping the computer awake through
+  a long browser-agent run (`caffeinate`, macOS).
 - **Sites change.** Naukri, LinkedIn and the boards change their markup; selectors live at the top of
   each bot's module and in `board.py` files so a breakage is a one-line fix.
 - **Accounts mode is not production.** Firebase is not connected, payments should stay in test mode,
