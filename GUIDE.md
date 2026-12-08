@@ -1587,8 +1587,8 @@ Submodules (code only): `froned-dashbord/` ([Morrow-frontend](https://github.com
 the dashboard), `morrow-api/` ([Morrow-api](https://github.com/GuptaSoujanya/Morrow-api), accounts and
 billing) and `hunt/` ([Morrow-hunt](https://github.com/GuptaSoujanya/Morrow-hunt), the security audit
 harness whose last verdict is in `QUARRY.md`). Commit and push inside a submodule's folder; its "Bump
-Morrow" workflow asks this repo's "Bump submodules" workflow to point `main` at the new commit (it also
-catches up every hour); then `git pull` here. Every code repo needs `MORROW_BUMP_TOKEN`, a fine-grained
+Morrow" workflow asks this repo's "Bump submodules" workflow to point `main` at the new commit; it runs
+only on such a push or by hand from the Actions tab, never on a timer. Then `git pull` here. Every code repo needs `MORROW_BUMP_TOKEN`, a fine-grained
 token with Contents read/write.
 
 ```

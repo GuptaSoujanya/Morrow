@@ -4,8 +4,9 @@
 #
 #   ci(<submodule>): bump submodule to commit <sha>
 #
-# Runs when a submodule repo's "Bump Morrow" workflow sends submodule-updated,
-# every hour as a catch-up, or by hand from the Actions tab.
+# Runs only after a push: a push to a submodule repo's main runs its "Bump Morrow"
+# workflow, which sends submodule-updated here. It can also be run by hand from the
+# Actions tab. There is no timer.
 #
 # Needs the secret MORROW_BUMP_TOKEN: a fine-grained token with Contents
 # read/write on Morrow, and ideally on every submodule repo. The default
@@ -13,17 +14,15 @@
 #
 # A submodule repo the token cannot read is still bumped: the submodule-updated
 # dispatch (and the manual inputs below) carry the repo and commit sha, and the
-# submodule pointer is set from that without fetching the repo. Only the hourly
-# catch-up needs read access, so a repo missing from the token is just skipped
-# there with a warning. Adding a submodule means copying bump-morrow.yml plus the
-# secret into that repo.
+# submodule pointer is set from that without fetching the repo. Every other
+# submodule is fetched, and one missing from the token is just skipped with a
+# warning. Adding a submodule means copying bump-morrow.yml plus the secret into
+# that repo.
 name: Bump submodules
 
 on:
   repository_dispatch:
     types: [submodule-updated]
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       repository:
