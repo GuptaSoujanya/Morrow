@@ -67,6 +67,21 @@ def normalize(value):
 
 # Gmail puts its "-- " line before the signature in a span of its own.
 SIGNATURE_SELECTOR = '.gmail_signature_prefix, .gmail_signature, [data-smartmail="gmail_signature"]'
+MESSAGE_BODY = '[contenteditable=true][aria-label="Message Body"]'
+# What Gmail lays over the text being written, such as Gemini's "Tab to improve, Esc to dismiss"
+# hint; it is never saved with the draft, and nothing typed lands in it.
+OVERLAY = '[contenteditable="false"]'
+
+
+def body_text(message):
+    """The message body's text, normalized, without Gmail's overlays."""
+    text = normalize(message.get_attribute('innerText'))
+    for overlay in message.find_elements(By.CSS_SELECTOR, OVERLAY):
+        shown = normalize(overlay.get_attribute('innerText'))
+        head, found, tail = text.rpartition(shown) if shown else ('', '', text)
+        if found:
+            text = normalize(head + ' ' + tail)
+    return text
 
 
 def body_matches(message, body):
@@ -75,7 +90,7 @@ def body_matches(message, body):
     This also reconciles a saved draft after interruption, when the local MIME
     contains the pitch but Gmail has appended the user's formatted signature.
     """
-    actual, expected = normalize(message.get_attribute('innerText')), normalize(body)
+    actual, expected = body_text(message), normalize(body)
     if actual == expected:
         return True
     signatures = message.find_elements(By.CSS_SELECTOR, SIGNATURE_SELECTOR)
@@ -179,7 +194,8 @@ class GmailDrafts:
         if len(subjects) != 1 or subjects[0].get_attribute('value') != subject:
             return False
         region = subjects[0].find_element(By.XPATH, 'ancestor::*[@role="region" and @data-compose-id][1]')
-        bodies = region.find_elements(By.CSS_SELECTOR, '[contenteditable=true][role=textbox]')
+        # Gmail's Gemini prompt ("Describe your change") is a second text box in the window.
+        bodies = region.find_elements(By.CSS_SELECTOR, MESSAGE_BODY)
         recipients = {e.get_attribute('email').lower() for e in region.find_elements(By.CSS_SELECTOR, '[email]') if e.get_attribute('email')}
         # Gmail's current recipient chips use data-hovercard-id on the visible address.
         recipients.update(e.get_attribute('data-hovercard-id').lower() for e in region.find_elements(By.CSS_SELECTOR, '[data-hovercard-id]') if '@' in (e.get_attribute('data-hovercard-id') or ''))
@@ -212,7 +228,7 @@ class GmailDrafts:
         message.send_keys(body + ('\n\n' if signatures else ''))
         preserved = [s.get_attribute('outerHTML') for s in message.find_elements(By.CSS_SELECTOR, SIGNATURE_SELECTOR)]
         expected = body + ('\n\n' + signature_text if signatures else '')
-        if original_html != preserved or normalize(message.get_attribute('innerText')) != normalize(expected):
+        if original_html != preserved or body_text(message) != normalize(expected):
             raise DraftVerificationError('The pitch or Gmail signature changed unexpectedly. Review Gmail Drafts.')
         # Verify the full observed signature on this save and after reopening.
         return expected
@@ -242,7 +258,7 @@ class GmailDrafts:
         recipient = self.wait(lambda _: self.visible('input[aria-label="To recipients"]'))[0]
         recipient.send_keys(row['recipient'], Keys.TAB)
         self.visible('input[name=subjectbox]')[0].send_keys(subject)
-        message = self.visible('[contenteditable=true][aria-label="Message Body"]')[0]
+        message = self.visible(MESSAGE_BODY)[0]
         body = self.insert_pitch(message, body)
         with tempfile.TemporaryDirectory(prefix='morrow-resume-') as folder:
             attachment = Path(folder) / filename

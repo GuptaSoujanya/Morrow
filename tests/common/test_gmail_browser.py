@@ -13,7 +13,9 @@ class Body:
     def get_attribute(self, _):
         return self.text
 
-    def find_elements(self, *_):
+    def find_elements(self, _by, selector):
+        if 'gmail_signature' not in selector:
+            return []
         return [SimpleNamespace(get_attribute=lambda _, text=text: text) for text in self.signatures]
 
 
@@ -41,9 +43,11 @@ def test_missing_signature_fails_when_verifying_the_complete_new_draft():
 
 
 class GmailBody:
-    """A compose body as Gmail builds it: the text, then its "-- " prefix and signature in their own elements.
-    Like the browser, it hands back only the elements the CSS selector names."""
+    """A compose body as Gmail builds it: the text, then its "-- " prefix and signature in their own elements,
+    and, a few seconds after typing stops, Gemini's hint in a non-editable span. Like the browser, it hands
+    back only the elements the CSS selector names."""
     PARTS = (("gmail_signature_prefix", "-- "), ("gmail_signature", "Jane Doe\nhttps://jane.dev"))
+    HINT = "Tab to improve,Esc to dismiss"
 
     def __init__(self, text):
         self.text = text
@@ -53,9 +57,12 @@ class GmailBody:
 
     def find_elements(self, _by, selector):
         classes = {part.strip()[1:] for part in selector.split(",") if part.strip().startswith(".")}
+        found = [(kind, text) for kind, text in self.PARTS if kind in classes]
+        if '[contenteditable="false"]' in selector and self.HINT in self.text:
+            found.append(("hint", self.HINT))
         return [SimpleNamespace(get_attribute=lambda name, kind=kind, text=text:
                                 text if name == "innerText" else '<span class="%s">%s</span>' % (kind, text))
-                for kind, text in self.PARTS if kind in classes]
+                for kind, text in found]
 
     def send_keys(self, typed):
         self.text = typed + self.text
@@ -76,3 +83,9 @@ def test_a_new_compose_window_with_the_signature_prefix_takes_the_pitch():
     expected = gmail.insert_pitch(message, "My résumé is attached.")
     assert message.text.startswith("My résumé is attached.\n\n") and body_matches(message, "My résumé is attached.")
     assert expected == "My résumé is attached.\n\n" + SIGNED
+
+
+def test_geminis_hint_in_the_body_is_not_read_as_part_of_the_pitch():
+    hinted = "My résumé is attached.\nTab to improve,Esc to dismiss" + SIGNED
+    assert body_matches(GmailBody(hinted), "My résumé is attached.")
+    assert not body_matches(GmailBody("My résumé is attached.\nTab to improve" + SIGNED), "My résumé is attached.")
