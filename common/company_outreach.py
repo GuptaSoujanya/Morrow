@@ -755,6 +755,7 @@ def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', comp
 
 
 def sync_browser(settings, row, gmail):
+    from .gmail_browser import ComposeBusy, DraftVerificationError
     if row['state'] not in ('local', 'needs_review'):
         return
     with store.connect(settings.db_path) as con:
@@ -766,10 +767,13 @@ def sync_browser(settings, row, gmail):
         link = gmail.save(row, uncertain=row['state']=='needs_review')
         data = dict(row['data'], gmail_browser_url=link)
         update(settings.db_path, row['draft_id'], 'gmail', data)
+    except ComposeBusy:
+        # Stopped before this draft was started, so it is safe to try again on the next run.
+        update(settings.db_path, row['draft_id'], 'local',
+               error='Another Gmail compose window was open, so this draft was not started. It is tried again on the next run.')
     except Exception as exc:
         # Never retry an uncertain autosave by opening another compose window.
         log.warning('Gmail browser draft check failed (%s).', type(exc).__name__)
-        from .gmail_browser import DraftVerificationError
         reason = str(exc) if isinstance(exc, DraftVerificationError) else 'Gmail could not verify the saved draft and résumé. Check the connection and review Drafts.'
         update(settings.db_path, row['draft_id'], 'needs_review', error=reason[:400])
 

@@ -28,6 +28,10 @@ class DraftVerificationError(ValueError):
     pass
 
 
+class ComposeBusy(DraftVerificationError):
+    """Another compose window was open, so this draft was not started: nothing changed in Gmail."""
+
+
 def available(settings, sender):
     if not connections.managed_profile(settings.browser_profile_dir):
         return False
@@ -61,7 +65,8 @@ def normalize(value):
     return ' '.join(str(value).split())
 
 
-SIGNATURE_SELECTOR = '.gmail_signature, [data-smartmail="gmail_signature"]'
+# Gmail puts its "-- " line before the signature in a span of its own.
+SIGNATURE_SELECTOR = '.gmail_signature_prefix, .gmail_signature, [data-smartmail="gmail_signature"]'
 
 
 def body_matches(message, body):
@@ -230,7 +235,7 @@ class GmailDrafts:
             raise DraftVerificationError('The earlier save could not be located. Review Gmail Drafts before retrying manually.')
         self.check_account()
         if self.visible('input[name=subjectbox]'):
-            raise DraftVerificationError('An existing Gmail compose window needs attention.')
+            raise ComposeBusy('An existing Gmail compose window needs attention.')
         self.compose()
         # Mark uncertainty before the first field is changed: Gmail autosaves.
         self.mutated = True

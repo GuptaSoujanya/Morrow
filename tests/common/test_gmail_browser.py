@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.gmail_browser import body_matches
+from common.gmail_browser import GmailDrafts, body_matches
 
 
 class Body:
@@ -38,3 +38,41 @@ def test_existing_signed_drafts_still_reconcile_without_rewriting():
 
 def test_missing_signature_fails_when_verifying_the_complete_new_draft():
     assert not body_matches(Body('My résumé is attached.'), 'My résumé is attached.\n\nJane Doe')
+
+
+class GmailBody:
+    """A compose body as Gmail builds it: the text, then its "-- " prefix and signature in their own elements.
+    Like the browser, it hands back only the elements the CSS selector names."""
+    PARTS = (("gmail_signature_prefix", "-- "), ("gmail_signature", "Jane Doe\nhttps://jane.dev"))
+
+    def __init__(self, text):
+        self.text = text
+
+    def get_attribute(self, name):
+        return self.text if name == "innerText" else ""
+
+    def find_elements(self, _by, selector):
+        classes = {part.strip()[1:] for part in selector.split(",") if part.strip().startswith(".")}
+        return [SimpleNamespace(get_attribute=lambda name, kind=kind, text=text:
+                                text if name == "innerText" else '<span class="%s">%s</span>' % (kind, text))
+                for kind, text in self.PARTS if kind in classes]
+
+    def send_keys(self, typed):
+        self.text = typed + self.text
+
+
+SIGNED = "\n\n-- \nJane Doe\nhttps://jane.dev"
+
+
+def test_gmails_signature_prefix_counts_as_the_signature_in_a_saved_draft():
+    assert body_matches(GmailBody("My résumé is attached." + SIGNED), "My résumé is attached.")
+    assert not body_matches(GmailBody("My résumé is attached.\nBest," + SIGNED), "My résumé is attached.")
+
+
+def test_a_new_compose_window_with_the_signature_prefix_takes_the_pitch():
+    gmail = GmailDrafts(None, "jane@example.com")
+    gmail.driver = SimpleNamespace(execute_script=lambda *args: None)
+    message = GmailBody(SIGNED)
+    expected = gmail.insert_pitch(message, "My résumé is attached.")
+    assert message.text.startswith("My résumé is attached.\n\n") and body_matches(message, "My résumé is attached.")
+    assert expected == "My résumé is attached.\n\n" + SIGNED

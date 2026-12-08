@@ -387,6 +387,25 @@ def test_browser_uncertain_save_requires_reconciliation_without_new_draft(setup)
     assert outreach.records(settings.db_path)[0]['state']=='gmail'
 
 
+def test_a_draft_stopped_by_another_open_compose_window_is_tried_again(setup):
+    from common.gmail_browser import ComposeBusy
+    settings, _, _ = setup
+    row = prepare(setup)
+    class Busy:
+        def save(self, row, uncertain=False):
+            raise ComposeBusy('An existing Gmail compose window needs attention.')
+    outreach.sync_browser(settings, row, Busy())
+    saved = outreach.records(settings.db_path)[0]
+    assert saved['state'] == 'local' and 'tried again' in saved['error']
+    calls = []
+    class Free:
+        def save(self, row, uncertain=False):
+            calls.append(uncertain)
+            return 'https://mail.google.com/mail/u/0/#search/verified'
+    outreach.sync_browser(settings, saved, Free())
+    assert calls == [False] and outreach.records(settings.db_path)[0]['state'] == 'gmail'
+
+
 def test_google_browser_requires_managed_session_with_same_verified_sender(setup):
     from common.gmail_browser import available
     from common.connections import mark_managed, write_metadata
