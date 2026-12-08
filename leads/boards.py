@@ -44,7 +44,7 @@ SITES = ("naukri", "hirist", "instahyre", "cutshort", "wellfound")
 #: The inbox pages of each board; read in this order.
 INBOX_SEEDS: Dict[str, Tuple[str, ...]] = {
     "naukri": ("https://www.naukri.com/mnjuser/inbox",),
-    "hirist": ("https://www.hirist.tech/chats",),
+    "hirist": ("https://www.hirist.com/chats",),
     "instahyre": ("https://www.instahyre.com/candidate/inbox/",),
     "cutshort": ("https://cutshort.io/profile/candidate-conversations?i=all",
                  "https://cutshort.io/profile/candidate-conversations?i=all&stage=awaiting"),
@@ -53,7 +53,7 @@ INBOX_SEEDS: Dict[str, Tuple[str, ...]] = {
 #: The page each board's sign-in check needs to see first (connections.verify reads account details there).
 SIGN_IN_PAGES: Dict[str, str] = {
     "naukri": "https://www.naukri.com/mnjuser/homepage",
-    "hirist": "https://www.hirist.tech/myprofile",
+    "hirist": "https://www.hirist.com/myprofile",
     "instahyre": "https://www.instahyre.com/candidate/profile/",
     "cutshort": "https://cutshort.io/profile/candidate-dashboard",
     "wellfound": "https://wellfound.com/profile/edit",

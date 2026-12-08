@@ -56,7 +56,7 @@ _FREE_MAIL = {
 }
 # A board or ATS relays many employers' mail; it does say which board the application went through.
 _BOARD_DOMAINS = {
-    "naukri.com", "linkedin.com", "indeed.com", "hirist.tech", "instahyre.com", "cutshort.io",
+    "naukri.com", "linkedin.com", "indeed.com", "hirist.com", "hirist.tech", "instahyre.com", "cutshort.io",
     "wellfound.com", "myworkdayjobs.com", "greenhouse.io", "lever.co", "ashbyhq.com",
     "smartrecruiters.com", "icims.com", "successfactors.com", "darwinbox.in", "keka.com",
 }

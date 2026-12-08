@@ -43,8 +43,8 @@ _PLAN: Dict[str, Dict[str, Any]] = {
                    "Profile performance", "Last updated"),
     },
     "hirist": {
-        "seeds": ("https://www.hirist.tech/myprofile", "https://www.hirist.tech/applied-jobs",
-                  "https://www.hirist.tech/chats", "https://www.hirist.tech/recruiterview"),
+        "seeds": ("https://www.hirist.com/myprofile", "https://www.hirist.com/applied-jobs",
+                  "https://www.hirist.com/chats", "https://www.hirist.com/recruiterview"),
         "follow": re.compile(r"applied|chat|message|recruiter|viewed|shortlist", re.I),
         "labels": ("Applied", "Viewed", "Shortlisted", "Rejected", "Unread", "Recruiter viewed", "Profile views",
                    "Chats", "Messages"),

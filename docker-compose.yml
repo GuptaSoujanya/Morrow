@@ -64,7 +64,7 @@ services:
       <<: *env
       SITE: hirist
       BROWSER_PROFILE_DIR: user/docker/browser/lanes/hirist
-      LOGIN_URL: https://www.hirist.tech/
+      LOGIN_URL: https://www.hirist.com/
     ports: ["127.0.0.1:6083:6080"]
 
   instahyre:

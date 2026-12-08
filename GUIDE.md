@@ -846,7 +846,7 @@ the script cannot finish goes to the browser agent when `BROWSER_AGENT=true`, ot
 again automatically.
 
 Sign in to each board once in the bot's browser (the run stops with this hint when a board is signed
-out): `python3 scripts/google_login.py https://www.hirist.tech/ https://www.instahyre.com/login/`, or the
+out): `python3 scripts/google_login.py https://www.hirist.com/ https://www.instahyre.com/login/`, or the
 dashboard's **Connections** page, or let `--create-profile` sign in or sign up and build the profile.
 What is board-specific lives in that bot's `board.py`: one `Board` record with its feed and search
 addresses, profile page, job-link pattern and the words on its Apply and Applied buttons. A new board is
@@ -1001,8 +1001,9 @@ its own **lane** (its profile stage, then its apply stage) with all lanes runnin
 default (`--bots N` caps it; `--bots 1` is one after another), while the AI agents run next to them
 (`--agents N` at a time): `research:resume` and the five briefing agents. Each stage runs as its own
 `python3 -m <bot>` process with its own Chrome profile: Naukri and LinkedIn keep theirs, each board gets
-`<BROWSER_PROFILE_DIR>/../lanes/<board>`, copied from the Naukri profile the first time. Each line of a
-lane's output is prefixed with the site.
+`<BROWSER_PROFILE_DIR>/../lanes/<board>`, copied from the Naukri profile the first time and again
+whenever Connections confirms a newer sign-in to that board there. Each line of a lane's output is
+prefixed with the site.
 
 The writing stages are described in [The 90-day study plan](#the-90-day-study-plan),
 [Daily briefings](#daily-briefings) and [Resume study notes](#resume-study-notes). A stage that exits
@@ -1204,8 +1205,11 @@ sheet, the profile editor and the company-site worklist.
 
 Every bot drives a Chrome profile Morrow owns, never your personal browser: `user/browser/naukri`
 (the main session, also used for Google and company sites), `user/browser/linkedin`, and one permanent
-lane per board under `user/browser/lanes/<board>`, which may inherit a closed Morrow session once and
-is never merged again. Nothing under `user/browser/` is ever committed.
+lane per board under `user/browser/lanes/<board>`. A lane copies the closed main session when it is
+made, and copies it again when Connections confirmed that board on the Main browser after the lane's own
+sign-in, so a board signed in on the Main browser reaches its runs at the next start while the Main browser
+is closed. Sessions are never merged. A board bot started by hand (`python3 -m hirist_bot`, ...) uses its
+lane too. Nothing under `user/browser/` is ever committed.
 
 **Connections** (`#/connections`) shows one card per account (Naukri, LinkedIn, Hirist, Instahyre,
 Cutshort, Wellfound, Google) with **Open sign-in** (a visible window on that site's login page: you type

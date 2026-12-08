@@ -39,6 +39,7 @@ _STALLED_QUESTION = re.compile(r"question='([^']*)'")
 #: How each board writes a job's id into its listing link; the ledger keys jobs the same way.
 _LISTING_IDS = (
     ("naukri.com", re.compile(r"(\d{9,})\b"), "{}"),
+    ("hirist.com", re.compile(r"(?:/job/|-)(\d+)(?:/|\?|$)"), "hirist:{}"),
     ("hirist.tech", re.compile(r"(?:/job/|-)(\d+)(?:/|\?|$)"), "hirist:{}"),
     ("instahyre.com", re.compile(r"/job-(\d+)"), "instahyre:{}"),
     ("wellfound.com", re.compile(r"/jobs/(\d+)"), "wellfound:{}"),

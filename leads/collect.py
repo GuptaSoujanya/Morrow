@@ -29,7 +29,7 @@ ACTION_KINDS = {
 #: Where each board shows its threads; the lead's url when the page gives no thread link.
 INBOX_URLS = {
     "naukri": "https://www.naukri.com/mnjuser/inbox",
-    "hirist": "https://www.hirist.tech/chats",
+    "hirist": "https://www.hirist.com/chats",
     "instahyre": "https://www.instahyre.com/candidate/inbox/",
     "cutshort": "https://cutshort.io/profile/candidate-conversations?i=all",
     "wellfound": "https://wellfound.com/jobs/messages",
