@@ -295,7 +295,7 @@ Applications sent across Naukri, job boards and company sites, the jobs found an
 | 📄 | **Resume** | Compiles your LaTeX resume and tailors it for each job by reordering what's already there, never adding to it |
 | 🎯 | **Apply** | Naukri, Hirist, Instahyre, Cutshort, Wellfound and company career sites (Greenhouse, Lever, Workday and more), ranked by an LLM against your resume |
 | 💬 | **Answer** | Fills in screening questions from your answers, your profile and quotes from your resume. If none of them has the answer, it asks you |
-| ✉️ | **Outreach** | Writes cold-email drafts to recruiters and one LinkedIn post a day, in your voice |
+| ✉️ | **Outreach** | Writes cold-email drafts to recruiters and one LinkedIn post a day, in your voice. Turn on `OUTREACH` and it also emails the companies it researched, connects with their HR and a team lead on LinkedIn, and messages whoever accepts with the job and your resume |
 | 📊 | **Report** | One daily report with what was applied, what was tried, what's left for you, and every run's log |
 | 🖥️ | **Dashboard** | Every bot as a button, live logs, a live view of each bot's browser, a Stop button, the application ledger and insights |
 

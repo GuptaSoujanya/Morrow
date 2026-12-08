@@ -1,5 +1,7 @@
 import json
 import os
+import smtplib
+import time
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
@@ -7,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from selenium.common.exceptions import TimeoutException
 
 from common import company_outreach as outreach, company_store as store
 from common.ledger import Ledger
@@ -591,3 +594,121 @@ def test_gmail_browser_search_waits_for_current_query_and_matching_rows(setup):
     assert len(gmail.search(subject,settings.google_email))==1
     gmail.account_url='https://mail.google.com/mail/u/0/'
     assert gmail.url('#drafts')=='https://mail.google.com/mail/u/0/#drafts'
+
+
+def prepare_send(setup):
+    """A pitch written with OUTREACH_SEND_EMAIL on: due to be sent."""
+    settings, profile, company = setup
+    outreach.make_local(settings, profile, object(), company, outreach.hiring_contacts(company)[0], SimpleNamespace(), send=True)
+    return outreach.records(settings.db_path)[0]
+
+
+@pytest.fixture
+def smtp():
+    class SMTP:
+        sent=[]
+        fail=None
+        def __init__(self,host,port,context=None,timeout=None):assert (host,port)==(outreach.SMTP_HOST,outreach.SMTP_PORT)
+        def login(self,user,password):pass
+        def send_message(self,message):
+            if SMTP.fail:raise SMTP.fail
+            SMTP.sent.append(message);return {}
+        def quit(self):pass
+    return SMTP
+
+
+def test_smtp_send_goes_once_to_the_published_address(setup,smtp):
+    settings,_,_=setup
+    settings.gmail_app_password='a'*16
+    row=prepare_send(setup)
+    assert row['data']['auto_send'] is True
+    assert outreach.send_pitch(settings,row,factory=smtp)=='sent'
+    saved=outreach.records(settings.db_path)[0]
+    assert saved['state']=='sent' and saved['data']['sent_at'] and [m['To'] for m in smtp.sent]==['careers@acmelabs.in']
+    assert outreach.send_pitch(settings,saved,factory=smtp)=='retry' and len(smtp.sent)==1
+
+
+@pytest.mark.parametrize('error,outcome,state',[
+    (smtplib.SMTPServerDisconnected('connection lost'),'stop','needs_review'),
+    (smtplib.SMTPRecipientsRefused({'careers@acmelabs.in':(550,b'No such user')}),'failed','failed')])
+def test_an_unclear_or_refused_smtp_send_is_never_sent_again(setup,smtp,error,outcome,state):
+    settings,_,_=setup
+    settings.gmail_app_password='a'*16
+    row=prepare_send(setup)
+    smtp.fail=error
+    assert outreach.send_pitch(settings,row,factory=smtp)==outcome
+    smtp.fail=None
+    saved=outreach.records(settings.db_path)[0]
+    assert saved['state']==state
+    assert outreach.send_pitch(settings,saved,factory=smtp)=='retry' and smtp.sent==[]
+
+
+def test_a_process_stopped_while_sending_leaves_the_email_for_review(setup):
+    settings,_,_=setup
+    row=prepare_send(setup)
+    outreach.update(settings.db_path,row['draft_id'],'sending',lease=time.time()-1)
+    saved=outreach.records(settings.db_path)[0]
+    assert saved['state']=='needs_review' and 'Sent folder' in saved['error']
+
+
+def test_daily_limit_counts_sent_mail_and_review_drafts_are_never_sent(setup,smtp,monkeypatch):
+    settings,_,_=setup
+    monkeypatch.setattr(outreach.smtplib,'SMTP_SSL',smtp)
+    draft=prepare(setup)
+    assert outreach.emails_today(settings)==1  # draft mode counts what was written today
+    settings.gmail_app_password='a'*16
+    settings.outreach_send_email,settings.outreach_emails_per_day,settings.outreach_email_gap_s=True,1,0
+    sender=outreach._Sender(settings)
+    sender.send(draft)
+    assert not sender.due(draft) and smtp.sent==[] and outreach.records(settings.db_path)[0]['state']=='local'
+    outreach.update(settings.db_path,draft['draft_id'],'local',dict(draft['data'],auto_send=True))
+    sender.send(outreach.records(settings.db_path)[0])
+    assert len(smtp.sent)==1 and sender.left==0 and outreach._Sender(settings).left==0
+
+
+def test_send_mode_needs_a_connected_gmail_before_writing_anything(setup):
+    settings,profile,_=setup
+    with pytest.raises(ValueError,match='Sending needs Gmail'):
+        outreach.run(settings,profile,object(),research=False,automatic=True,send=True)
+    assert outreach.records(settings.db_path)==[]
+
+
+class SendingGmail:
+    """The signed-in Gmail browser: saves the draft, then Send either works or Gmail stops after the click."""
+    def __init__(self,click_fails=False):
+        self.click_fails,self.sent_clicked,self.saves,self.sends,self.in_sent=click_fails,False,0,0,''
+    def save(self,row,uncertain=False):
+        self.saves+=1
+        return 'https://mail.google.com/mail/u/0/#drafts?compose=abc'
+    def send(self,row):
+        self.sends+=1
+        self.sent_clicked=True
+        if self.click_fails:raise TimeoutException('the compose window did not close')
+        return 'https://mail.google.com/mail/u/0/#sent/FMfcg'
+    def find_sent(self,row):return self.in_sent
+
+
+def test_browser_send_saves_the_draft_then_sends_it_once(setup):
+    settings,_,company=setup
+    gmail=SendingGmail()
+    assert outreach.send_pitch(settings,prepare_send(setup),gmail=gmail)=='sent'
+    saved=outreach.records(settings.db_path)[0]
+    assert (gmail.saves,gmail.sends,saved['state'])==(1,1,'sent')
+    assert outreach.send_pitch(settings,saved,gmail=gmail)=='retry' and gmail.sends==1
+    outreach.attach_rows(settings,[company])
+    assert company['drafts'][0]['gmail_url'].endswith('#sent/FMfcg') and company['drafts'][0]['sent_at']
+
+
+def test_browser_send_interrupted_after_the_click_is_reconciled_never_resent(setup):
+    settings,_,_=setup
+    settings.outreach_send_email,settings.outreach_email_gap_s=True,0
+    gmail=SendingGmail(click_fails=True)
+    assert outreach.send_pitch(settings,prepare_send(setup),gmail=gmail)=='stop'
+    saved=outreach.records(settings.db_path)[0]
+    assert saved['state']=='needs_review' and 'not sent again' in saved['error']
+    sender=outreach._Sender(settings,gmail)
+    sender.send(saved)  # not in Gmail's Sent: left for the person
+    assert gmail.sends==1 and outreach.records(settings.db_path)[0]['state']=='needs_review'
+    gmail.in_sent='https://mail.google.com/mail/u/0/#search/in%3Asent'
+    sender.send(outreach.records(settings.db_path)[0])
+    assert gmail.sends==1 and outreach.records(settings.db_path)[0]['state']=='sent'

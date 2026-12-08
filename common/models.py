@@ -538,6 +538,23 @@ class Settings:
     cold_email_from: str = ""
     gmail_app_password: str = ""
     cold_email_limit: int = 10
+    # Outreach (python3 -m outreach): each weekday, emails to the researched companies' published
+    # hiring addresses, LinkedIn connection requests to their HR and the job's team, and the next
+    # day a message with the job and resume to everyone who accepted. Off until outreach is on.
+    # outreach_send_email off leaves the emails as Gmail drafts for review; on sends them over
+    # Gmail SMTP (gmail_app_password). The limits keep Gmail and LinkedIn from treating the
+    # account as a spammer's: LinkedIn restricts accounts that send many requests or use tools.
+    outreach: bool = False
+    outreach_send_email: bool = False
+    outreach_emails_per_day: int = 15
+    #: Seconds between two sent emails, varied by half either way.
+    outreach_email_gap_s: int = 120
+    outreach_invites_per_day: int = 10
+    outreach_invites_per_week: int = 50
+    outreach_people_per_company: int = 3
+    #: A connection request still pending after this many days is withdrawn: pending ones count against you.
+    outreach_withdraw_after_days: int = 21
+    outreach_weekdays_only: bool = True
     # One Markdown report per day: what ran, what was applied to, what is left.
     report_dir: str = "user/reports"
     # The study site in database/course/; the report names one module of its plan a day.

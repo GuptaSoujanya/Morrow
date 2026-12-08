@@ -23,7 +23,7 @@ from .answer_notifications import PREFIX as ANSWER_EVENT_PREFIX, MAX_EVENT_BYTES
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 READ_GRACE_S = 1.0
 BOARDS = ("naukri", "hirist", "instahyre", "cutshort", "wellfound")
-STAGES = ("learn", "research:resume", "research:companies", "diagnose", "autofix", "leads:mail", "profile:linkedin",
+STAGES = ("learn", "research:resume", "research:companies", "outreach", "diagnose", "autofix", "leads:mail", "profile:linkedin",
           "apply:startups", *(f"{group}:{board}" for group in ("inbox", "profile", "apply") for board in BOARDS),
           *(f"brief:{name}" for name in ("goal", "system-design", "papers", "tech-news", "companies", "repositories")))
 STUDY_STAGES = frozenset(('learn', 'brief:papers', 'brief:tech-news', 'brief:repositories'))
@@ -49,6 +49,8 @@ def resources_for(command: Command, action: str) -> frozenset[str]:
         resources.update(('stage:research:companies', 'email:drafts', 'browser:main'))
     if action == 'cold_email':
         resources.add('email:drafts')
+    if action == 'outreach':
+        resources.update(('stage:outreach', 'email:drafts', 'browser:main', 'browser:linkedin'))
     if action in ("install", "tests"):
         return frozenset({"workspace"})
     if action in ("naukri", "profile", "external", "assist", "google"):
@@ -88,6 +90,9 @@ def resources_for(command: Command, action: str) -> frozenset[str]:
         # It writes replies and drafts in the same Gmail account as the recruiter and company emails,
         # and without an app password it reads Gmail through the main browser profile.
         resources.update(("email:drafts", "browser:main"))
+    if "outreach" in selected:
+        # Gmail through the main browser profile, and the LinkedIn browser for requests and messages.
+        resources.update(("email:drafts", "browser:main", "browser:linkedin"))
     return frozenset(resources)
 
 

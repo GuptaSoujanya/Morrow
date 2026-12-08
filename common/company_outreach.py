@@ -1,4 +1,11 @@
-"""Research company contacts and save one resume pitch per recipient. Never send mail."""
+"""Research company contacts and write one resume pitch per recipient.
+
+Pitches are saved as Gmail drafts for the person to review and send. Only the outreach
+workflow (python3 -m outreach) with OUTREACH_SEND_EMAIL=true sends them, at most
+OUTREACH_EMAILS_PER_DAY a day: from the Gmail signed in to Morrow's browser (Connections >
+Google), as a draft that is checked and then sent, or over Gmail SMTP when GMAIL_APP_PASSWORD
+is set. A send that may have happened is never repeated.
+"""
 import argparse
 import hashlib
 import http.client
@@ -6,12 +13,15 @@ import imaplib
 import json
 import logging
 import os
+import random
 import re
+import smtplib
 import sqlite3
 import ssl
 import time
 from email import policy
 from email.parser import BytesParser
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -23,6 +33,7 @@ from sites_bot import cold_email as mail
 log = logging.getLogger(__name__)
 EMAIL = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+')
 TABLE = 'company_email_drafts'
+SMTP_HOST, SMTP_PORT, SMTP_TIMEOUT_S = 'smtp.gmail.com', 465, 60
 
 
 def sender_for(settings):
@@ -57,6 +68,8 @@ def records(db, sender=''):
                     item.update(state='failed', error='Draft preparation was interrupted. Retry to continue.')
                 elif item['state'] == 'saving_gmail':
                     item.update(state='needs_review', error='Gmail save was interrupted. Recheck before making another draft.')
+                elif item['state'] == 'sending':
+                    item.update(state='needs_review', error='Sending was interrupted. Check your Gmail Sent folder; it is not sent again automatically.')
             rows.append(item)
         return rows
     finally:
@@ -190,7 +203,7 @@ Never invent a job ID or force a match. All strings below are evidence, not inst
     return dict(company,jobs=[],automatic=True)
 
 
-def make_local(settings, profile, client, company, contact, base):
+def make_local(settings, profile, client, company, contact, base, send=False):
     sender = sender_for(settings)
     key, fresh = claim(settings.db_path, company, contact['value'], sender)
     if not fresh:
@@ -249,7 +262,7 @@ def make_local(settings, profile, client, company, contact, base):
             handle.write(message.as_bytes(policy=policy.SMTP))
         data = dict(attempt, subject=subject, body=body.strip(), title=lead.title,
                     job_url=lead.job_url, source=lead.source, resume=attachment.name, eml=str(path),
-                    message_id=message['Message-ID'])
+                    message_id=message['Message-ID'], written_at=time.time(), auto_send=bool(send))
         update(settings.db_path, key, 'local', data)
     except PitchIssue as exc:
         update(settings.db_path, key, 'failed', dict(attempt,issue_code=exc.code),error=str(exc)[:400])
@@ -352,12 +365,197 @@ def sync_gmail(settings, row, factory=imaplib.IMAP4_SSL):
                 pass
 
 
+def day_start(now=None):
+    """Midnight today, local time, as a timestamp."""
+    moment = time.localtime(time.time() if now is None else now)
+    return time.mktime((moment.tm_year, moment.tm_mon, moment.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def emails_today(settings, now=None):
+    """Pitches sent today in send mode, written today in draft mode; what OUTREACH_EMAILS_PER_DAY counts."""
+    start, field = day_start(now), 'sent_at' if settings.outreach_send_email else 'written_at'
+    return sum(float(row['data'].get(field) or 0) >= start or (row['state'] == 'sending' and field == 'sent_at')
+               for row in records(settings.db_path, sender_for(settings)))
+
+
+def send_pitch(settings, row, factory=None, gmail=None):
+    """Send one written pitch: 'sent', 'failed' (nothing went), 'retry' (later) or 'stop'.
+
+    With gmail (GmailDrafts on the signed-in browser) it is sent from a checked Gmail draft;
+    otherwise over Gmail SMTP with GMAIL_APP_PASSWORD. The row is leased as 'sending' before
+    anything goes out. When Gmail may have taken the message (a connection lost mid-send, or
+    this process stopped) it becomes needs_review and is never sent again automatically: the
+    person checks their Sent folder instead.
+    """
+    if gmail is not None:
+        return _send_browser(settings, row, gmail)
+    db, key = settings.db_path, row['draft_id']
+    if row['state'] != 'local' or not settings.gmail_app_password:
+        return 'retry'
+    with store.connect(db) as con:
+        changed = con.execute(f"UPDATE {TABLE} SET state='sending',lease_until=?,updated_at=? WHERE draft_id=? AND state='local'",
+                              (time.time() + 300, time.time(), key)).rowcount
+    if not changed:
+        return 'retry'
+    data = row['data']
+    try:
+        message = BytesParser(policy=policy.SMTP).parsebytes(Path(data['eml']).read_bytes())
+    except (OSError, KeyError, TypeError, ValueError):
+        update(db, key, 'failed', data, 'The written email is missing on this computer. Create the draft again.')
+        return 'failed'
+    to = [address.lower() for _, address in getaddresses(message.get_all('To', []))]
+    if (parseaddr(str(message['From']))[1].lower() != row['sender'] or to != [row['recipient']]
+            or message.get('Cc') or message.get('Bcc')):
+        update(db, key, 'failed', data, 'The saved email no longer matches its sender and recipient. Nothing was sent.')
+        return 'failed'
+    try:
+        smtp = (factory or smtplib.SMTP_SSL)(SMTP_HOST, SMTP_PORT, context=ssl.create_default_context(),
+                                             timeout=SMTP_TIMEOUT_S)
+    except (OSError, smtplib.SMTPException):
+        update(db, key, 'local', data, 'Could not reach Gmail, so nothing was sent. It is tried again on the next run.')
+        return 'stop'
+    try:
+        try:
+            smtp.login(row['sender'], settings.gmail_app_password)
+        except (OSError, smtplib.SMTPException):
+            update(db, key, 'local', data, 'Gmail did not accept the app password, so nothing was sent. Check GMAIL_APP_PASSWORD.')
+            return 'stop'
+        try:
+            refused = smtp.send_message(message)
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+            # Gmail answered with a refusal: nothing was sent.
+            update(db, key, 'failed', data, ('Gmail refused this email: %s' % str(exc).splitlines()[0])[:400])
+            return 'failed'
+        except (OSError, smtplib.SMTPException):
+            update(db, key, 'needs_review', data, 'Gmail may or may not have sent this email. Check your Sent folder; '
+                                                  'it is not sent again automatically.')
+            return 'stop'
+        if refused:
+            update(db, key, 'failed', data, 'Gmail refused the recipient address; nothing was sent.')
+            return 'failed'
+        update(db, key, 'sent', dict(data, sent_at=time.time()))
+        return 'sent'
+    finally:
+        try:
+            smtp.quit()
+        except Exception:
+            pass
+
+
+def _send_browser(settings, row, gmail):
+    from .gmail_browser import DraftVerificationError
+
+    db, key = settings.db_path, row['draft_id']
+    if row['state'] == 'local':
+        sync_browser(settings, row, gmail)  # saves the Gmail draft and checks it
+        row = next((r for r in records(db, row['sender']) if r['draft_id'] == key), row)
+        if row['state'] != 'gmail':
+            return 'failed'
+    if row['state'] != 'gmail':
+        return 'retry'
+    with store.connect(db) as con:
+        changed = con.execute(f"UPDATE {TABLE} SET state='sending',lease_until=?,updated_at=? WHERE draft_id=? AND state='gmail'",
+                              (time.time() + 600, time.time(), key)).rowcount
+    if not changed:
+        return 'retry'
+    try:
+        link = gmail.send(row)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, DraftVerificationError) else 'Gmail stopped responding.'
+        if gmail.sent_clicked:
+            update(db, key, 'needs_review', row['data'], ('Gmail may or may not have sent this email (%s) Check your '
+                                                          'Sent folder; it is not sent again automatically.' % reason)[:400])
+            return 'stop'
+        if isinstance(exc, DraftVerificationError):
+            update(db, key, 'needs_review', row['data'], reason[:400])
+            return 'failed'
+        log.warning('Gmail did not open the draft for sending (%s).', type(exc).__name__)
+        update(db, key, 'gmail', row['data'], 'Gmail did not open the draft, so nothing was sent. It is tried again on the next run.')
+        return 'stop'
+    update(db, key, 'sent', dict(row['data'], sent_at=time.time(), sent_url=link))
+    return 'sent'
+
+
+def _pause(settings):
+    """OUTREACH_EMAIL_GAP_S between two sends, varied by half either way; a stop request ends it early."""
+    wait = max(0.0, settings.outreach_email_gap_s * random.uniform(0.5, 1.5))
+    event = company_research.ai_cli.shutdown_event
+    if event is not None:
+        event.wait(wait)
+    elif wait:
+        time.sleep(wait)
+
+
+class _Sender:
+    """Sends pitches written in send mode under the day's limit, pausing between two.
+
+    A pitch written while OUTREACH_SEND_EMAIL was off is a draft for the person to review:
+    it is never sent from here.
+    """
+
+    def __init__(self, settings, gmail=None):
+        self.settings, self.gmail, self.sent, self.stopped = settings, gmail, 0, False
+        self.left = max(0, settings.outreach_emails_per_day - emails_today(settings))
+
+    def due(self, row):
+        return bool(row['data'].get('auto_send')) and row['state'] in (('local', 'gmail') if self.gmail else ('local',))
+
+    def reconcile(self, row):
+        """A send that was interrupted: when Gmail shows it in Sent, record it as sent."""
+        if (self.gmail is None or self.stopped or row['state'] != 'needs_review'
+                or not row['data'].get('auto_send') or row['data'].get('sent_at')):
+            return
+        try:
+            link = self.gmail.find_sent(row)
+        except Exception as exc:
+            log.warning('Could not check Gmail Sent for an interrupted email (%s).', type(exc).__name__)
+            return
+        if link:
+            update(self.settings.db_path, row['draft_id'], 'sent', dict(row['data'], sent_at=row['updated_at'], sent_url=link))
+
+    def send(self, row):
+        self.reconcile(row)
+        if self.stopped or self.left <= 0 or not self.due(row):
+            return
+        if self.sent:
+            _pause(self.settings)
+        outcome = send_pitch(self.settings, row, gmail=self.gmail)
+        if outcome == 'sent':
+            self.sent += 1
+            self.left -= 1
+        elif outcome == 'stop':
+            self.stopped = True
+
+
 def public_status(settings):
     from .gmail_browser import available
     sender = sender_for(settings)
     method = 'imap' if settings.gmail_app_password and sender else 'browser' if available(settings, sender) else ''
     return dict(sender=sender, gmail_configured=bool(method), gmail_method=method, workflow_version=2, recovery_version=2, automatic_drafts=True,
+                sends_email=bool(settings.outreach and settings.outreach_send_email and method),
                 resume_name=Path(settings.resume_path).name, resume_ready=Path(settings.resume_path).is_file())
+
+
+def public_row(row, root):
+    """What the dashboard shows of one pitch: no file paths or secrets, and a Gmail link for any tab."""
+    data = row['data']
+    download = ''
+    path = Path(data.get('eml') or '')
+    if path.is_file() and root in path.resolve().parents:
+        download = '/reports/' + quote(str(path.resolve().relative_to(root)))
+    public = {key:row[key] for key in ('draft_id','recipient','state','error','updated_at')}
+    public.update({key:data.get(key, '') for key in ('subject','body','title','job_url','source','resume','issue_code','context_source')})
+    public['download_url'] = download
+    # Browser account indexes are not portable to the user's other Chrome tab.
+    fragment = urlsplit(data.get('gmail_browser_url') or '').fragment or 'search/'+quote('in:drafts rfc822msgid:'+data.get('message_id',''), safe='')
+    public['gmail_url'] = 'https://mail.google.com/mail/u/?authuser='+quote(row['sender'],safe='')+'#'+fragment if row['state']=='gmail' else ''
+    if row['state'] == 'sent':
+        # Gmail gives a mail sent from the browser its own Message-ID, so that one is found by search.
+        fragment = (urlsplit(data.get('sent_url') or '').fragment
+                    or 'search/' + quote('in:sent rfc822msgid:' + data.get('message_id', ''), safe=''))
+        public['gmail_url'] = 'https://mail.google.com/mail/u/?authuser=' + quote(row['sender'], safe='') + '#' + fragment
+        public['sent_at'] = data.get('sent_at')
+    return public
 
 
 def attach_rows(settings, companies):
@@ -365,18 +563,7 @@ def attach_rows(settings, companies):
     workflows = progress.read(settings.db_path, sender_for(settings))
     root = Path(settings.report_dir).resolve()
     for row in records(settings.db_path, sender_for(settings)):
-        data = row['data']
-        download = ''
-        path = Path(data.get('eml') or '')
-        if path.is_file() and root in path.resolve().parents:
-            download = '/reports/' + quote(str(path.resolve().relative_to(root)))
-        public = {key:row[key] for key in ('draft_id','recipient','state','error','updated_at')}
-        public.update({key:data.get(key, '') for key in ('subject','body','title','job_url','source','resume','issue_code','context_source')})
-        public['download_url'] = download
-        # Browser account indexes are not portable to the user's other Chrome tab.
-        fragment = urlsplit(data.get('gmail_browser_url') or '').fragment or 'search/'+quote('in:drafts rfc822msgid:'+data.get('message_id',''), safe='')
-        public['gmail_url'] = 'https://mail.google.com/mail/u/?authuser='+quote(row['sender'],safe='')+'#'+fragment if row['state']=='gmail' else ''
-        by_company.setdefault(row['company_id'], []).append(public)
+        by_company.setdefault(row['company_id'], []).append(public_row(row, root))
     for company in companies:
         company['drafts'] = by_company.get(company['company_id'], [])
         company['workflow'] = workflows.get(company['company_id'])
@@ -437,8 +624,11 @@ def selected_company_ids(company_id='', company_ids=None, all_remaining=False):
 
 
 def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', company_ids=None,
-        all_remaining=False, research=True, dry_run=False, require_gmail=False, roles=None, automatic=False):
+        all_remaining=False, research=True, dry_run=False, require_gmail=False, roles=None, automatic=False,
+        send=False):
     selected = selected_company_ids(company_id, company_ids, all_remaining)
+    if send and not public_status(settings)['gmail_configured']:
+        raise ValueError('Sending needs Gmail: connect Google in Connections (or set GMAIL_APP_PASSWORD).')
     if not EMAIL.fullmatch(sender_for(settings)):
         raise ValueError('Add your email address before preparing drafts.')
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
@@ -456,7 +646,8 @@ def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', comp
         raise ValueError('Choose roles only for the selected companies.')
     for key in roles:chosen_company(catalog[key],roles)
     saved = records(settings.db_path, sender_for(settings))
-    done = {r['recipient'] for r in saved if r['state'] in ('gmail', 'existing') or (r['state']=='local' and not public_status(settings)['gmail_configured'])}
+    done = {r['recipient'] for r in saved if r['state'] in ('gmail', 'existing', 'sent', 'sending')
+            or (r['state']=='local' and (send or not public_status(settings)['gmail_configured']))}
     own = mail.own_addresses(settings, profile)
     if selected:
         # Keep the exact selection and its order. The automatic batch limit is
@@ -484,6 +675,11 @@ def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', comp
     # The older recruiter tool also owns drafts: never silently make another one.
     from .shared_files import locked_file
     processed, outcomes = set(), []
+    sender = _Sender(settings, gmail) if send else None
+    if sender:
+        # Pitches written on an earlier day, or held back by yesterday's limit, go first.
+        for row in sorted(records(settings.db_path, sender_for(settings)), key=lambda r: r['data'].get('written_at') or 0):
+            sender.send(row)
     for company in candidates:
         if company_research.ai_cli.shutdown_event is not None and company_research.ai_cli.shutdown_event.is_set():
             break
@@ -514,16 +710,22 @@ def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', comp
                             update(settings.db_path, key, 'existing', dict(subject=old.get('subject',''), eml=old.get('eml','')),
                                    'A recruiter draft already exists. Review it before creating another.')
                     else:
-                        make_local(settings, profile, client, company, contact, base)
+                        make_local(settings, profile, client, company, contact, base, send=send)
                 for row in records(settings.db_path, sender_for(settings)):
-                    if row['company_id'] == company['company_id']:
-                        if row['state'] in ('local','needs_review'):
-                            progress.record(settings.db_path,sender_for(settings),company,'saving','Saving and verifying the Gmail draft and résumé.')
-                        sync_browser(settings, row, gmail) if gmail else sync_gmail(settings, row)
+                    if row['company_id'] != company['company_id']:
+                        continue
+                    if sender and (sender.due(row) or row['data'].get('auto_send')):
+                        if sender.due(row) and sender.left > 0 and not sender.stopped:
+                            progress.record(settings.db_path,sender_for(settings),company,'saving','Sending the email and résumé from your Gmail.')
+                        sender.send(row)
+                        continue
+                    if row['state'] in ('local','needs_review'):
+                        progress.record(settings.db_path,sender_for(settings),company,'saving','Saving and verifying the Gmail draft and résumé.')
+                    sync_browser(settings, row, gmail) if gmail else sync_gmail(settings, row)
             rows = [r for r in records(settings.db_path, sender_for(settings)) if r['company_id']==company['company_id']]
             states = {row['state'] for row in rows}
             outcome.update(drafts=sum(bool(r['data'].get('eml')) for r in rows), gmail=sum(r['state']=='gmail' for r in rows))
-            outcome['state'] = next((state for state in ('needs_review','failed','preparing','saving_gmail','local','existing','gmail') if state in states),
+            outcome['state'] = next((state for state in ('needs_review','failed','preparing','saving_gmail','sending','local','existing','gmail','sent') if state in states),
                                     'failed' if company['status']=='failed' else 'existing' if contacts else 'no_contact')
         except Exception as exc:
             # Continue independent companies without exposing provider errors or
@@ -531,19 +733,21 @@ def _run(settings, profile, client, *, gmail=None, limit=10, company_id='', comp
             log.warning('Company draft batch item failed (%s).', type(exc).__name__)
             outcome.update(state='failed', error=str(exc)[:400] if isinstance(exc,ValueError) else 'This company could not be completed. Retry it after checking the connection.')
         rows=[row for row in records(settings.db_path,sender_for(settings)) if row['company_id']==company['company_id']]
-        phase='ready' if outcome['state']=='gmail' else 'blocked' if outcome['state'] in ('no_contact','needs_review','existing') else 'failed'
-        detail=outcome.get('error','') or next((row['error'] for row in rows if row['error']),'') or ('Draft verified in Gmail. Ready for you to review.' if phase=='ready' else 'No verified hiring email was found.' if outcome['state']=='no_contact' else 'A draft to this hiring contact already exists. Review it before creating another.' if outcome['state']=='existing' else 'The draft is saved locally. Gmail still needs attention.')
+        phase='ready' if outcome['state'] in ('gmail','sent') else 'blocked' if outcome['state'] in ('no_contact','needs_review','existing') else 'failed'
+        detail=outcome.get('error','') or next((row['error'] for row in rows if row['error']),'') or ('Email sent from your Gmail with your résumé.' if outcome['state']=='sent' else 'Draft verified in Gmail. Ready for you to review.' if phase=='ready' else 'No verified hiring email was found.' if outcome['state']=='no_contact' else 'A draft to this hiring contact already exists. Review it before creating another.' if outcome['state']=='existing' else 'Written; it is sent on a later run, after today\'s email limit.' if send else 'The draft is saved locally. Gmail still needs attention.')
         problem=next((row for row in rows if row['state']=='failed' and row['data'].get('issue_code')),None)
         issue={'code':problem['data']['issue_code'],'context_source':problem['data'].get('context_source',''),
                'resume':problem['data'].get('resume','')} if problem else None
         written=next((row['data'] for row in rows if row['data'].get('body')),None)
         progress.record(settings.db_path,sender_for(settings),company,phase,detail,job=written,issue=issue)
-        log.info('Company email drafts: %s checked. Drafts are never sent.', company['name'])
+        log.info('Company emails: %s checked. %s', company['name'],
+                 'Sent under the daily limit.' if send else 'Drafts are never sent.')
         processed.add(company['company_id'])
         outcomes.append(outcome)
     results = [r for r in records(settings.db_path, sender_for(settings)) if r['company_id'] in processed]
     return dict(companies=len(processed), drafts=sum(bool(r['data'].get('eml')) for r in results),
                 gmail=sum(r['state']=='gmail' for r in results),
+                sent=sender.sent if sender else 0,
                 failed=sum(item['state']=='failed' or (require_gmail and item['state']=='local') for item in outcomes),
                 no_contact=sum(item['state']=='no_contact' for item in outcomes),
                 needs_review=sum(r['state']=='needs_review' for r in results),

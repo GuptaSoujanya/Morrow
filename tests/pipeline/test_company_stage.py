@@ -38,3 +38,13 @@ def test_company_research_is_last_and_can_be_selected_independently():
     stages=run.build_stages(args(),['hirist'])
     assert stages[-1].name=='research:companies' and stages[-1].final
     assert [s.name for s in run.selected(stages,['research:companies'],[])]==['research:companies']
+
+
+def test_outreach_runs_last_and_only_when_turned_on(monkeypatch):
+    assert 'outreach' not in [s.name for s in run.build_stages(args(),['hirist'])]
+    monkeypatch.setattr(run, '_outreach_on', lambda env:True)
+    flags=[]
+    monkeypatch.setattr(run, '_outreach', lambda given:flags.append(given) or 0)
+    stages=run.build_stages(Namespace(**{**vars(args()),'dry_run':True}),['hirist'])
+    assert [s.name for s in stages][-2:]==['research:companies','outreach'] and stages[-1].final
+    assert stages[-1].work()==0 and flags==[['--dry-run']]

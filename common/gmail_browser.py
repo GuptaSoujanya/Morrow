@@ -1,7 +1,9 @@
 """Save and re-open drafts using Morrow's already signed-in Google browser.
 
-Only compose, upload, save/close and search are used. There is no send action.
-Unknown account, ambiguous matches and interrupted writes fail closed.
+Compose, upload, save/close and search are used. Only GmailDrafts.send clicks Send, and only for
+the outreach workflow with OUTREACH_SEND_EMAIL on: it sends a draft this module saved, after
+checking it again word for word. Unknown account, ambiguous matches and interrupted writes fail
+closed, and a send Gmail does not confirm is never repeated.
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ from email.utils import getaddresses, parseaddr
 from pathlib import Path
 import re
 import tempfile
+import time
 from urllib.parse import quote, urlsplit
 
 from selenium.common.exceptions import TimeoutException, WebDriverException
@@ -85,6 +88,7 @@ class GmailDrafts:
         self.settings, self.sender, self.factory = settings, sender, driver_factory
         self.driver = None
         self.mutated = False
+        self.sent_clicked = False
         self.account_url = ''
 
     def __enter__(self):
@@ -141,9 +145,12 @@ class GmailDrafts:
         buttons[0].click()
         self.wait(lambda _: not self.visible('input[name=subjectbox]'))
 
-    def search(self, subject, recipient):
+    def query(self, subject, recipient, where='anywhere'):
         safe_subject = subject.replace('"', ' ').replace('\\', ' ')
-        query = f'in:anywhere to:({recipient}) subject:"{safe_subject}"'
+        return f'in:{where} to:({recipient}) subject:"{safe_subject}"'
+
+    def search(self, subject, recipient, where='anywhere'):
+        query = self.query(subject, recipient, where)
         self.driver.get(self.url('#search/' + quote(query, safe='')))
         self.wait(lambda d: d.find_elements(By.CSS_SELECTOR, '[role=main]'))
         self.check_account()
@@ -247,3 +254,48 @@ class GmailDrafts:
         self.wait_verified(subject, body, filename, row['recipient'])
         self.close_compose()
         return self.driver.current_url
+
+    def find_sent(self, row):
+        """A link to row's message in Sent, or '' when Gmail shows none there."""
+        subject = draft_content(Path(row['data']['eml']).read_bytes(), self.sender, row['recipient'])[0]
+        matches = self.search(subject, row['recipient'], where='sent')
+        if len(matches) > 1:
+            raise DraftVerificationError('More than one sent message matches this email. Review Gmail Sent.')
+        return self.url('#search/' + quote(self.query(subject, row['recipient'], 'sent'), safe='')) if matches else ''
+
+    def send(self, row, confirm_s=120, poll_s=5.0):
+        """Send the draft save() made for row and return a link to it in Sent.
+
+        The draft is reopened and checked word for word, the résumé included, before Send is
+        clicked. sent_clicked tells the caller whether Send was clicked: after that, a failure
+        means Gmail may have sent it, so it must never be sent again automatically.
+        """
+        self.sent_clicked = False
+        subject, body, filename, _ = draft_content(Path(row['data']['eml']).read_bytes(), self.sender, row['recipient'])
+        matches = self.search(subject, row['recipient'])
+        if len(matches) != 1 or not re.search(r'\bDraft\b', matches[0].text):
+            raise DraftVerificationError('The saved draft could not be found on its own in Gmail. Review Drafts and Sent; nothing was sent.')
+        matches[0].click()
+        self.wait(lambda _: self.visible('input[name=subjectbox]'))
+        self.wait_verified(subject, body, filename, row['recipient'])
+        self.check_account()
+        subjects = self.visible('input[name=subjectbox]')
+        if len(subjects) != 1:
+            raise DraftVerificationError('More than one Gmail compose window is open; nothing was sent.')
+        region = subjects[0].find_element(By.XPATH, 'ancestor::*[@role="region" and @data-compose-id][1]')
+        buttons = [button for button in region.find_elements(By.CSS_SELECTOR, '[role=button]')
+                   if button.is_displayed() and normalize(button.get_attribute('innerText')) == 'Send']
+        if len(buttons) != 1:
+            raise DraftVerificationError('Gmail’s Send button could not be identified safely; nothing was sent.')
+        self.sent_clicked = True
+        buttons[0].click()
+        self.wait(lambda _: not self.visible('input[name=subjectbox]'))
+        # Gmail holds a sent mail back for its undo period; it shows in Sent once it has gone.
+        deadline = time.monotonic() + confirm_s
+        while True:
+            link = self.find_sent(row)
+            if link:
+                return link
+            if time.monotonic() >= deadline:
+                raise DraftVerificationError('Gmail has not shown the email in Sent yet.')
+            time.sleep(poll_s)

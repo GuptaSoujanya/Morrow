@@ -26,6 +26,9 @@ the same day skips the done ones and retries the rest.
 5. apply:<board>        each board's apply run via its own bot (<board>_bot.cli)
 6. research:resume      any missing user/research/resume-learning file, written by the AI CLI
 7. brief:<agent>        goal, system-design, papers, tech-news, companies, repositories
+8. outreach             with OUTREACH=true, the last stage: emails to the researched companies, then
+                        LinkedIn connection requests and, from the next day, a message with the job
+                        and resume to whoever accepted (outreach.flow)
 
 Every site runs at the same time, each site's profile then apply stage in its own
 process and Chrome profile (pipeline/lanes.py). --bots N (or PIPELINE_BOTS=N) caps
@@ -134,6 +137,18 @@ def _startup_bot(flags: List[str]) -> int:
     from startup_bot import cli
 
     return cli.main(flags)
+
+
+def _outreach_on(env: Optional[str]) -> bool:
+    from common import config
+
+    return config.load_settings(env).outreach
+
+
+def _outreach(flags: List[str]) -> int:
+    from outreach import flow
+
+    return flow.main(flags)
 
 
 def _replies_on(env: Optional[str]) -> str:
@@ -311,6 +326,10 @@ def build_stages(args: argparse.Namespace, boards: List[str]) -> List[Stage]:
     # (opencode, else claude, else kiro). AUTOFIX=false turns it into a report of what would change.
     stages.append(Stage("autofix", lambda: _autofix(common), final=True))
     stages.append(Stage('research:companies', lambda: _company_research(args), final=True))
+    if _outreach_on(args.env):
+        # Last: it writes to the companies research just found, and uses the main and LinkedIn
+        # browsers, which the lanes have released by now.
+        stages.append(Stage("outreach", lambda: _outreach(dry + common), final=True))
     return stages
 
 

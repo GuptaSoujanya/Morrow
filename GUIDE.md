@@ -18,7 +18,8 @@ Every feature, command and setting in detail. For the short version, see the [RE
      [Recruiter leads](#recruiter-leads-questionnaires-inbox-threads-and-hiring-mail-answered-for-you)
    - Your profile and resume: [Profile updater and review](#keeping-the-naukri-profile-recently-updated-and-reviewing-it-everywhere),
      [Resume and tailoring](#your-resume-edit-the-latex-the-bot-does-the-rest), [Your data folder and answers](#your-data-folder-the-files-you-edit)
-   - Outreach: [Cold emails](#cold-emails-to-recruiters-drafts-only), [LinkedIn](#linkedin-one-post-a-day)
+   - Outreach: [Cold emails](#cold-emails-to-recruiters-drafts-only), [Email and LinkedIn outreach](#outreach-email-and-linkedin),
+     [LinkedIn](#linkedin-one-post-a-day)
    - Learning: [The 90-day study plan](#the-90-day-study-plan), [Daily briefings](#daily-briefings),
      [Resume study notes](#resume-study-notes), [The course](#the-course-prepforge), [DSA practice and the code runner](#dsa-practice-and-the-code-runner),
      [AI practice papers and weekly exams](#ai-practice-papers-and-weekly-exams), [Progress, streaks, XP and badges](#progress-streaks-xp-and-badges),
@@ -59,6 +60,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | | A browser agent (Claude Code over Playwright MCP) that takes over a stuck site in the same Chrome window | `sites_bot.browser_agent`, `BROWSER_AGENT=true` |
 | **Answer** | Screening questions answered from your `answers.txt`, then your profile, then the model with quotes; the AI fills blanks in your own files from quoted lines; honest judgements (0 years, N/A, Other) with the reason written next to them | `common.assist`, `JUDGE_ANSWERS` |
 | **Outreach** | Cold emails to recruiters whose address a posting published, written from your resume, saved as `.eml` drafts and Gmail drafts, never sent | `sites_bot.cold_email` |
+| | Each weekday, a pitch to every researched company's published hiring address (Gmail drafts, or sent from your Gmail), LinkedIn connection requests to its HR and a team lead, and from the next day a message with the job and your resume to whoever accepted | `python3 -m outreach`, `OUTREACH=true` |
 | | One LinkedIn post a day about a fresh article on your topics, in your voice, with an image card and a PDF carousel, verified at every step | `python3 -m linkedin_bot` |
 | **Report** | `user/reports/<date>/report.md`: applied, tried, left for you, profile slots, resumes tailored, LinkedIn, AI edits with quotes, every run's log | `common.report` |
 | **Run it all** | One resumable morning pipeline: learn, profiles, applications, briefings; every site in its own process and Chrome profile, or in its own Docker container with its screen in your browser | `python3 -m pipeline`, `docker compose` |
@@ -183,6 +185,7 @@ manually started server with Ctrl+C in its terminal; the launcher manages only i
 | **Flows** (`#/pipeline`) | Today's pipeline checkpoint refreshed every 5 s, **Resume workflow**, **Retry this stage**, full run or one group or stage, CLI choice, agent concurrency, date |
 | **Action inbox** (`#/todo`) | Every question the bots could not answer and every blank fact in your profile, answered in place |
 | **Applications** (`#/records`) | The ledger: search, discovered jobs vs attempts, filter by board, outcome and date, sort by score |
+| **Outreach** (`#/reach-out`) | The [outreach round](#outreach-email-and-linkedin), refreshed every 8 s: emails and LinkedIn requests today against their limits, the Gmail and LinkedIn sign-ins, **Plan today**, **Preview LinkedIn** and **Run now**, everyone contacted with where they stand and the message they were sent, and every company email with a Gmail link |
 | **Learning** (`#/learning`) | Today's checklist, DSA practice (22 topics, code editor with run and submit), the 72-problem DSA sheet, AI practice papers and weekly exams (needs `claude` or `kiro`), resume topics, the full course with chapter completion, saved research library, progress with heatmap, streaks, XP and badges |
 | **Data hub** (`#/data`) | Every file the bots wrote, searchable, with inline PDF preview and download |
 | **Insights** (`#/analytics`) | Funnel, outcomes, score and platform comparisons, CSV export |
@@ -360,6 +363,19 @@ python3 -m sites_bot.cold_email [options]
 | `--limit N` | drafts this run (default `COLD_EMAIL_LIMIT`, 10) |
 | `--to ADDRESS --company C --title T --url U` | one draft to one address about one posting |
 | `--dry-run` | print the emails, save nothing |
+
+```
+python3 -m outreach [options]
+```
+
+| Flag | Effect |
+|---|---|
+| (none) | one round: the emails, then LinkedIn follow-ups and connection requests (needs `OUTREACH=true`) |
+| `--dry-run` | what the round would do: no browser opens, nothing is sent or recorded (`DRY_RUN=true` does the same) |
+| `--preview` | the LinkedIn agent finds people and checks requests but clicks nothing; no email |
+| `--no-email`, `--no-linkedin` | skip that part |
+| `--any-day` | run on a weekend too |
+| `--force` | run once although `OUTREACH` is off |
 
 ### Resume, answers, report, profile plan
 
@@ -943,6 +959,53 @@ Morrow stops the CLI from reaching its model.
 - **Once per address:** `user/inputs/cold_emails.jsonl` records every draft; the same address is not
   written to again for 30 days. At most `COLD_EMAIL_LIMIT` drafts a run.
 
+### Outreach: email and LinkedIn
+
+Off until `OUTREACH=true`. Then `outreach` is the morning pipeline's last stage, after
+`research:companies`, and the **Outreach** page (or **Bot Crew → Email & LinkedIn outreach**) runs a round by hand. A round runs on
+weekdays only (`OUTREACH_WEEKDAYS_ONLY`) and has three parts:
+
+1. **Email.** Each researched company with a published hiring address (the **Companies** page) gets the
+   pitch that Create draft writes: from your resume and the company's best-matching saved job, with the
+   resume attached. With `OUTREACH_SEND_EMAIL=false` (the default) they stay Gmail drafts for you to
+   read and send. With `true` they are sent from your Gmail: in the browser signed in to Google in
+   **Connections** (the account must be the address in your profile), or over SMTP when
+   `GMAIL_APP_PASSWORD` is set. Read the first day's drafts before you turn sending on. At most
+   `OUTREACH_EMAILS_PER_DAY` are sent a day, `OUTREACH_EMAIL_GAP_S` apart (varied by half either way). Each draft
+   is checked again word for word, résumé included, before Send is clicked. An email that may have
+   gone (Gmail stopped responding after Send, or the run was stopped) is marked for review and never
+   sent again; the next round marks it sent when Gmail's Sent folder shows it. A pitch written while
+   sending was off stays a draft.
+2. **LinkedIn requests.** Claude Code's browser agent, in the LinkedIn browser signed in through
+   Connections, opens the company's LinkedIn page and sends connection requests, without a note, to
+   people who work there now: HR or recruiters, and one person who leads the job's team
+   (`OUTREACH_PEOPLE_PER_COMPANY`, 3: two in HR, one in the team). Companies you emailed go first, then
+   companies with a saved job scoring at least `MIN_SCORE`; never your current employer. At most
+   `OUTREACH_INVITES_PER_DAY` a day and `OUTREACH_INVITES_PER_WEEK` in any seven days. Free LinkedIn
+   accounts may add a note to only a few requests a month, so the introduction waits for the message.
+3. **Messages.** From the next day the agent checks everyone invited. Whoever accepted gets one
+   message, filled in from your saved facts rather than written by a model: the job title, job ID and
+   link, with your resume attached. A request still pending after `OUTREACH_WITHDRAW_AFTER_DAYS` is
+   withdrawn. Nobody is messaged at a company that answered your email (a mail lead from the address
+   you wrote to, or from its company domain), and someone you already have a conversation with is left
+   to you.
+
+- **Stops:** when LinkedIn warns about your invitations or account, or asks whether you know someone,
+  the agent stops and the LinkedIn part rests for three days. A security check stops the round (exit
+  code 2) until you finish it. A message the agent cannot confirm is marked "Check the conversation"
+  and never sent again.
+- **Where it shows:** the **Outreach** page has today's counts against the limits, everyone contacted
+  and where they stand (request sent, accepted, messaged, withdrawn, needs you), the message each was
+  sent, and every email. Each company's drawer on **Companies** lists its people under **LinkedIn**.
+  Each agent task keeps its prompt and `outreach-report.json` in its own folder.
+- **Without `claude`** only the email part runs; the LinkedIn part is Claude Code's browser agent.
+- **Keep the limits low.** Gmail treats a personal account that sends a lot of cold mail as a
+  spammer's, and LinkedIn restricts accounts that send many requests or use automation. Both risks are
+  your account's.
+
+`python3 -m outreach --dry-run` shows the saved sign-ins a round would use, the emails it would write,
+the requests left today and the next companies, without opening a browser.
+
 ### Daily report
 
 Every run rewrites `user/reports/<YYYY-MM-DD>/report.md`: jobs applied to today on Naukri, the boards
@@ -1004,6 +1067,9 @@ default (`--bots N` caps it; `--bots 1` is one after another), while the AI agen
 `<BROWSER_PROFILE_DIR>/../lanes/<board>`, copied from the Naukri profile the first time and again
 whenever Connections confirms a newer sign-in to that board there. Each line of a lane's output is
 prefixed with the site.
+
+After every lane and agent has finished, the final stages run in turn: the funnel audit, its fixes and
+company research, and with `OUTREACH=true`, [outreach](#outreach-email-and-linkedin) last.
 
 The writing stages are described in [The 90-day study plan](#the-90-day-study-plan),
 [Daily briefings](#daily-briefings) and [Resume study notes](#resume-study-notes). A stage that exits
@@ -1456,6 +1522,15 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `PLATFORMS` | hirist,instahyre | boards for `sites_bot.platforms` and the pipeline (`cutshort`, `wellfound` too) |
 | `PLATFORM_LIMIT` | 10 | applications per board per run |
 | `COLD_EMAIL_LIMIT` | 10 | drafts per run |
+| `OUTREACH` | false | the outreach round, as the pipeline's last stage |
+| `OUTREACH_SEND_EMAIL` | false | send the round's emails from your Gmail instead of leaving drafts |
+| `OUTREACH_EMAILS_PER_DAY` | 15 | emails sent a day; with sending off, companies drafted in a round |
+| `OUTREACH_EMAIL_GAP_S` | 120 | seconds between two sends, varied by half either way |
+| `OUTREACH_INVITES_PER_DAY` | 10 | LinkedIn connection requests a day |
+| `OUTREACH_INVITES_PER_WEEK` | 50 | LinkedIn connection requests in any seven days |
+| `OUTREACH_PEOPLE_PER_COMPANY` | 3 | people per company: HR, and from two on one lead in the job's team |
+| `OUTREACH_WITHDRAW_AFTER_DAYS` | 21 | a request pending this long is withdrawn |
+| `OUTREACH_WEEKDAYS_ONLY` | true | no round on Saturday or Sunday |
 | `PIPELINE_AI_CLI` | both | `both`, `claude`, `kiro` |
 | `PIPELINE_AI_TIMEOUT_S` | 1800 | per agent call |
 | `PIPELINE_AI_MODEL` | empty | model for the pipeline's CLI calls |
