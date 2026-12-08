@@ -215,7 +215,7 @@ def create_driver(settings: Settings) -> webdriver.Remote:
     """
     if settings.session_only:
         from .connections import create_driver as managed_driver
-        return _register_preview(managed_driver(settings))
+        return _register_preview(managed_driver(settings, run_lease=True))
     if settings.background:
         settings.headless = True
     if profile_dir_for(settings, "chrome") is None:

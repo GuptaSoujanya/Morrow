@@ -23,6 +23,10 @@ from . import os_compat
 
 MARKER = ".morrow-managed.json"
 METADATA = ".morrow-connections.json"
+#: Locked by a run's browser on a managed profile from before Chrome starts until the driver quits (or the
+#: process ends). Studio shares the Chrome that Morrow Connections opens on the main profile; this lock is
+#: how it tells a bot's browser from that one and keeps its tabs out of a run's window.
+RUN_LEASE = ".morrow-run.lock"
 
 
 class BrowserProfileLocked(ValueError):
@@ -231,8 +235,56 @@ def profile_lock_message(base: Path) -> str:
             "retrying. Profile: %s" % base)
 
 
-def create_driver(settings):
-    """Chrome only, one persistent profile, no fallback to an anonymous session."""
+def run_active(base: Path) -> bool:
+    """Whether a run's browser holds RUN_LEASE on this managed profile."""
+    try:
+        descriptor = os_compat.open_no_follow(Path(base) / RUN_LEASE, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        os_compat.lock(descriptor, blocking=False)
+    except OSError:
+        return True
+    else:
+        os_compat.unlock(descriptor)
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _take_run_lease(base: Path) -> int:
+    """RUN_LEASE for a run's browser; BrowserProfileLocked while another run's browser holds it."""
+    descriptor = os_compat.open_no_follow(base / RUN_LEASE, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os_compat.lock(descriptor, blocking=False)
+    except OSError:
+        os.close(descriptor)
+        raise BrowserProfileLocked(profile_lock_message(base)) from None
+    return descriptor
+
+
+def _release_on_quit(driver, lease: int) -> None:
+    """Close the lease, and so unlock it, once: when the driver quits."""
+    quit_browser = driver.quit
+    held = [lease]
+
+    def quit():
+        try:
+            return quit_browser()
+        finally:
+            while held:
+                os.close(held.pop())
+
+    driver.quit = quit
+
+
+def create_driver(settings, run_lease: bool = False):
+    """Chrome only, one persistent profile, no fallback to an anonymous session.
+
+    `run_lease` marks the profile as driven by a run (RUN_LEASE) for as long as this browser lives.
+    """
     from selenium import webdriver
     from common import browser
 
@@ -243,11 +295,19 @@ def create_driver(settings):
         raise BrowserProfileLocked(profile_lock_message(base))
     private_dir(base)
     private_dir(base / "chrome")
-    options = browser._chrome_options(settings, str(base / "chrome"))
-    binary = chrome_binary()
-    if binary:
-        options.binary_location = binary
-    driver = webdriver.Chrome(service=browser.chromedriver_service(options), options=options)
+    lease = _take_run_lease(base) if run_lease else None
+    try:
+        options = browser._chrome_options(settings, str(base / "chrome"))
+        binary = chrome_binary()
+        if binary:
+            options.binary_location = binary
+        driver = webdriver.Chrome(service=browser.chromedriver_service(options), options=options)
+    except BaseException:
+        if lease is not None:
+            os.close(lease)
+        raise
+    if lease is not None:
+        _release_on_quit(driver, lease)
     try:
         return browser._position_visible_window(browser._configure_driver(driver), settings)
     except Exception:

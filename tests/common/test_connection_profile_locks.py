@@ -210,3 +210,45 @@ def test_model_name_fallback_hostname_counts_as_local(monkeypatch):
     names = connections.local_hostnames()
     assert "macbookpro" in names
     assert "soujanya-mac" in names and "soujanya-mac.local" in names
+
+
+class _Chrome:
+    def __init__(self, service=None, options=None):
+        self.quits = 0
+
+    def quit(self):
+        self.quits += 1
+
+
+@pytest.fixture
+def chrome(monkeypatch):
+    from selenium import webdriver
+    from common import browser
+
+    monkeypatch.setattr(webdriver, "Chrome", _Chrome)
+    monkeypatch.setattr(browser, "chromedriver_service", lambda options: None)
+    monkeypatch.setattr(browser, "_configure_driver", lambda driver: driver)
+    monkeypatch.setattr(browser, "_position_visible_window", lambda driver, settings: driver)
+    monkeypatch.setattr(connections, "chrome_binary", lambda: "")
+
+
+def test_a_runs_browser_holds_the_run_lease_until_it_quits(profile, chrome):
+    """Studio reads the lease to keep its tabs out of a bot's window; a second run's browser never starts."""
+    from common.models import Settings
+
+    settings = Settings(browser_profile_dir=str(profile))
+    driver = connections.create_driver(settings, run_lease=True)
+    assert connections.run_active(profile) is True
+    with pytest.raises(connections.BrowserProfileLocked):
+        connections.create_driver(settings, run_lease=True)
+    driver.quit()
+    driver.quit()
+    assert driver.quits == 2
+    assert connections.run_active(profile) is False
+
+
+def test_the_connections_browser_takes_no_run_lease(profile, chrome):
+    from common.models import Settings
+
+    connections.create_driver(Settings(browser_profile_dir=str(profile)))
+    assert connections.run_active(profile) is False

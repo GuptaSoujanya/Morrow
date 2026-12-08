@@ -38,8 +38,8 @@ def test_managed_driver_is_registered_without_repositioning(monkeypatch):
     from common import connections
     events = []
     driver = SimpleNamespace()
-    monkeypatch.setattr(connections, "create_driver", lambda settings: driver)
+    monkeypatch.setattr(connections, "create_driver", lambda settings, run_lease: events.append(("lease", run_lease)) or driver)
     monkeypatch.setattr(browser, "_position_visible_window", lambda *args: events.append("unexpected position"))
     monkeypatch.setattr(browser_preview, "register", lambda value: events.append("register"))
     assert browser.create_driver(Settings(session_only=True)) is driver
-    assert events == ["register"]
+    assert events == [("lease", True), "register"]
