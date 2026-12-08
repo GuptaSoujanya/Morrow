@@ -43,7 +43,7 @@ PROVIDERS = {
         Provider("google", "Google", "https://accounts.google.com/", "https://myaccount.google.com/", ("google.com",)),
         Provider("naukri", "Naukri", "https://www.naukri.com/nlogin/login", "https://www.naukri.com/mnjuser/profile", ("naukri.com",)),
         Provider("linkedin", "LinkedIn", "https://www.linkedin.com/login", "https://www.linkedin.com/feed/", ("linkedin.com",)),
-        Provider("hirist", "Hirist", "https://www.hirist.tech/", "https://www.hirist.tech/myprofile", ("hirist.tech", "hirist.com")),
+        Provider("hirist", "Hirist", "https://www.hirist.com/", "https://www.hirist.com/myprofile", ("hirist.com", "hirist.tech")),
         Provider("instahyre", "Instahyre", "https://www.instahyre.com/login/", "https://www.instahyre.com/candidate/profile/", ("instahyre.com",)),
         Provider("cutshort", "Cutshort", "https://cutshort.io/login", "https://cutshort.io/profile/candidate-dashboard", ("cutshort.io",)),
         Provider("wellfound", "Wellfound", "https://wellfound.com/login", "https://wellfound.com/profile/edit", ("wellfound.com",)),

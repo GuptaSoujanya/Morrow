@@ -366,6 +366,30 @@ def signed_out(driver: Any, board: Board) -> bool:
     return bool(_controls(driver, board.signed_out))
 
 
+def still_signed_out(driver: Any, board: Board, url: str) -> bool:
+    """True when `url`, already open, shows the board's sign-in control and does again after one more load.
+
+    A new browser can get a board's signed-out landing page on its first visit while the saved session is
+    restored behind it: Hirist answers that visit with its home page and a Login button, and serves the
+    signed-in job feed from the same address on the next.
+    """
+    if not signed_out(driver, board):
+        return False
+    if not safe_get(driver, url):
+        return True
+    time.sleep(PAGE_WAIT_S)
+    return signed_out(driver, board)
+
+
+def sign_in_hint(settings: Settings, board: Board) -> str:
+    """Where to sign in to the browser profile this run used: the board's own lane, or the main profile."""
+    if Path(settings.browser_profile_dir or "").name == board.name:
+        return ("Sign in under Connections in the dashboard, on 'Parallel lane · %s' or on the Main browser; a "
+                "Main-browser sign-in reaches this site's browser at the next run that starts while the Main browser "
+                "is closed" % board.label)
+    return "Sign in once with: scripts/google_login.py %s" % board.home
+
+
 def _page_text(driver: Any) -> str:
     try:
         return driver.execute_script("return document.body ? document.body.innerText : ''") or ""
@@ -755,10 +779,8 @@ def run_board(
             logger.error("%s: could not open %s", board.label, board.home)
             return summary
         time.sleep(PAGE_WAIT_S)
-        if signed_out(driver, board):
-            logger.error(
-                "%s is signed out in the bot's browser. Sign in once with: scripts/google_login.py %s",
-                board.label, board.home)
+        if still_signed_out(driver, board, board.home):
+            logger.error("%s is signed out in the bot's browser. %s.", board.label, sign_in_hint(settings, board))
             return summary
         if board.name in _QUESTIONNAIRES and not dry_run:
             finish_pending = importlib.import_module(_QUESTIONNAIRES[board.name]).finish_pending
@@ -994,10 +1016,10 @@ def update_profile(driver: Any, board: Board, settings: Settings, profile: Profi
         logger.error("%s: could not open %s", board.label, board.profile_url)
         return False
     time.sleep(PAGE_WAIT_S)
-    if signed_out(driver, board):
+    if still_signed_out(driver, board, board.profile_url):
         if not create:
-            logger.error("%s is signed out. Sign in once with scripts/google_login.py (or pass --create-profile), "
-                         "then run again.", board.label)
+            logger.error("%s is signed out. %s (or pass --create-profile), then run again.",
+                         board.label, sign_in_hint(settings, board))
             return False
         if not create_profile(driver, board, settings, profile, resume_pdf, dry_run):
             return False
@@ -1066,7 +1088,7 @@ def chosen_boards(names: Optional[List[str]], settings: Settings) -> List[Board]
 
 def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     """Run the board loop; `only` limits it to one board (the per-board bots call this)."""
-    from common import browser, config, ledger as ledger_module, llm, profile as profile_module, report
+    from common import browser, browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common import resume as resume_module
     from common.answers import AnswerEngine
     from common.run import (EXIT_CONFIG, EXIT_FAILED, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log,
@@ -1100,54 +1122,56 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     except resume_module.ResumeError as exc:
         logger.warning("No resume PDF to attach (%s)", exc)
         resume_pdf = None
-    try:
-        drivers = [browser.create_driver(settings)]
-    except BROWSER_GONE as exc:
-        logger.error("The browser could not be started: %s", _reason(exc))
-        ledger.close()
-        return EXIT_FAILED
-
-    def restart() -> Optional[Any]:
-        if len(drivers) > MAX_BROWSER_RESTARTS:
-            return None
-        logger.warning("The browser closed (quit by hand, or it went away); opening a new one and going on.")
-        try:
-            drivers[-1].quit()
-        except BROWSER_GONE:
-            pass
-        try:
-            drivers.append(browser.create_driver(settings))
-        except BROWSER_GONE as exc:
-            logger.error("A new browser could not be started: %s", _reason(exc))
-            return None
-        return drivers[-1]
-
     totals: Dict[str, RunSummary] = {}
     profiles_failed: List[str] = []
     boards_failed: List[str] = []
     try:
         for board in boards:
-            if not browser_alive(drivers[-1]) and restart() is None:
-                logger.error("The browser keeps closing; stopping.")
+            # The board's own browser profile, as the dashboard and the pipeline give it, so a run started
+            # by hand never shares a Chrome with Naukri, Studio or another board.
+            board_settings = browser_lanes.own_profile(settings, board.name)
+            try:
+                drivers = [browser.create_driver(board_settings)]
+            except BROWSER_GONE as exc:
+                logger.error("%s: the browser could not be started: %s", board.label, _reason(exc))
                 boards_failed.append(board.label)
-                break
-            if args.update_profile or args.profile_only or args.create_profile:
-                if not update_profile(drivers[-1], board, settings, profile, resume_pdf, args.dry_run,
-                                      create=args.create_profile):
-                    profiles_failed.append(board.label)
-            if args.profile_only:
                 continue
-            summary = attempt_board(board, lambda: run_board(drivers[-1], board, settings, profile, ledger, engine,
-                                                             client, limit, args.dry_run, resume_pdf, restart), restart)
-            if summary is None:
-                boards_failed.append(board.label)
-            else:
-                totals[board.label] = summary
+
+            def restart() -> Optional[Any]:
+                if len(drivers) > MAX_BROWSER_RESTARTS:
+                    return None
+                logger.warning("The browser closed (quit by hand, or it went away); opening a new one and going on.")
+                try:
+                    drivers[-1].quit()
+                except BROWSER_GONE:
+                    pass
+                try:
+                    drivers.append(browser.create_driver(board_settings))
+                except BROWSER_GONE as exc:
+                    logger.error("A new browser could not be started: %s", _reason(exc))
+                    return None
+                return drivers[-1]
+
+            try:
+                if args.update_profile or args.profile_only or args.create_profile:
+                    if not update_profile(drivers[-1], board, board_settings, profile, resume_pdf, args.dry_run,
+                                          create=args.create_profile):
+                        profiles_failed.append(board.label)
+                if args.profile_only:
+                    continue
+                summary = attempt_board(board, lambda: run_board(drivers[-1], board, board_settings, profile, ledger,
+                                                                 engine, client, limit, args.dry_run, resume_pdf,
+                                                                 restart), restart)
+                if summary is None:
+                    boards_failed.append(board.label)
+                else:
+                    totals[board.label] = summary
+            finally:
+                try:
+                    drivers[-1].quit()
+                except WebDriverException:
+                    pass
     finally:
-        try:
-            drivers[-1].quit()
-        except WebDriverException:
-            pass
         ledger.close()
     for label, summary in totals.items():
         logger.info("%s: applied %d, tried %d, for you %d, errors %d (collected %d, eligible %d)", label,

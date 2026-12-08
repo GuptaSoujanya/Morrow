@@ -224,7 +224,7 @@ def test_hidden_email_cannot_verify_expected_account():
 
 
 def test_known_current_profile_targets_replace_obsolete_generic_routes():
-    assert PROVIDERS["hirist"].check == "https://www.hirist.tech/myprofile"
+    assert PROVIDERS["hirist"].check == "https://www.hirist.com/myprofile"
     assert PROVIDERS["cutshort"].check == "https://cutshort.io/profile/candidate-dashboard"
 
 

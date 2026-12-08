@@ -87,7 +87,7 @@ def _successful_upload(transcript, staged, persisted_at):
                 if ("### Ran Playwright code" not in result or re.search(r"^(?:### Error|Error:)", result, re.M)
                         or len(code) != 1
                         or json.loads(code[0]) != [str(staged)]
-                        or not re.search(r"Page URL: https://www\.hirist\.tech/registration/addPersonalDetails(?:\s|$)", result)):
+                        or not re.search(r"Page URL: https://www\.hirist\.(?:com|tech)/registration/addPersonalDetails(?:\s|$)", result)):
                     return False
                 # Hirist displays local India time with second precision. Allow
                 # only clock/rounding tolerance around this actual upload call.

@@ -143,7 +143,7 @@ def rule_queries(local: Dict[str, Any], days: int) -> List[Dict[str, Any]]:
          "positive words in the subject, any sender"),
         ("from:cutshort.io subject:(RE: OR questionnaire OR replied OR message)", "Cutshort recruiter replies and questionnaires"),
         ("from:naukri.com -subject:(jobs OR alert OR recommended OR vacancies OR openings)", "Naukri mail that is not a job alert"),
-        ("from:(hirist.tech OR instahyre.com OR wellfound.com) subject:(shortlist OR interview OR message OR viewed OR reply)",
+        ("from:(hirist.com OR hirist.tech OR instahyre.com OR wellfound.com) subject:(shortlist OR interview OR message OR viewed OR reply)",
          "board mail that reports recruiter action"),
     ]
     companies = [name for name, _ in applied_companies(local)]

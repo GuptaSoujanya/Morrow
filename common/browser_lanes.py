@@ -2,8 +2,11 @@
 
 The main automation session belongs to Naukri; LinkedIn already has its own
 configured session. Other sites receive a permanent sibling profile. A new
-profile may inherit a *closed*, Morrow-managed Chrome session once. We never
-merge it again, copy a personal browser profile, or publish an incomplete copy.
+profile may inherit a *closed*, Morrow-managed Chrome session. It is copied again
+only when Morrow Connections confirmed that site on the main profile after the
+site profile's own sign-in, so a sign-in made in the Main browser reaches the
+site's runs. We never merge sessions, copy a personal browser profile, or
+publish an incomplete copy.
 
 Call ``prepare_all`` before starting any processes in a batch. Dashboard callers
 also coordinate this preparation with Connections browser starts under their
@@ -13,6 +16,8 @@ additional protection; unavailable donors produce a fresh session-only profile.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -23,6 +28,7 @@ import tempfile
 from typing import Dict, Iterable, Optional
 
 from common import connections, os_compat
+from common.models import Settings
 
 
 logger = logging.getLogger(__name__)
@@ -229,12 +235,68 @@ def _metadata_snapshot(source: Path):
         os.close(descriptor)
 
 
+def _verified_at(base: Path, lane: str) -> Optional[datetime]:
+    """When Morrow Connections last confirmed a sign-in to `lane` on this profile, if it holds one."""
+    record = connections.read_metadata(base).get(lane)
+    if not isinstance(record, dict) or record.get("state") != "connected":
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(record.get("last_verified_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _signed_in_since(source: Path, folder: Path, lane: str) -> bool:
+    """The site was signed in on the main profile after the site profile's own sign-in, or it has none."""
+    newer = _verified_at(source, lane)
+    own = _verified_at(folder, lane)
+    return newer is not None and (own is None or newer > own)
+
+
+def _swap(staging: Path, folder: Path) -> None:
+    """Put the complete copy in `staging` where `folder` is, restoring `folder` if that fails."""
+    retired = Path(tempfile.mkdtemp(prefix=".%s-retired-" % folder.name, dir=folder.parent))
+    try:
+        os_compat.replace(folder, retired / "profile")
+    except OSError:
+        os.rmdir(retired)
+        raise
+    try:
+        os_compat.replace(staging, folder)
+    except OSError:
+        os_compat.replace(retired / "profile", folder)
+        os.rmdir(retired)
+        raise
+    shutil.rmtree(retired)
+
+
+def _recopy(lane: str, source: Path, folder: Path) -> None:
+    """Replace the site profile with a fresh copy of the closed main profile; keep it whenever that cannot be done."""
+    if connections.profile_locked(folder):
+        logger.info("[lanes] %s: its browser is open; the newer sign-in in the main browser is copied at a later start", lane)
+        return
+    staging = Path(tempfile.mkdtemp(prefix=".%s-" % lane, dir=folder.parent))
+    try:
+        if _seed(source, staging):
+            _write_marker(staging)
+            _swap(staging, folder)
+            logger.info("[lanes] %s: took the newer sign-in from the main browser", lane)
+    except OSError as exc:
+        logger.info("[lanes] %s: kept its own session; the newer sign-in in the main browser is copied at a later "
+                    "start, once that browser is closed (%s)", lane, exc)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
 def prepare(lane: str, base: str) -> Dict[str, str]:
     """Prepare one persistent site session, returning child-process overrides.
 
     A live, unowned, or changing donor is not copied. That site's clean managed
     profile can be connected normally; it will never borrow a running browser.
-    Existing site profiles are reused without replacing their saved sessions.
+    Existing site profiles keep their saved sessions unless the main profile holds
+    a newer confirmed sign-in to the site (_signed_in_since).
     """
     folder = profile_dir(lane, base)
     if folder is None:
@@ -243,6 +305,8 @@ def prepare(lane: str, base: str) -> Dict[str, str]:
     environment = {"BROWSER_PROFILE_DIR": str(folder)}
     with _preparation_lock(folder.parent, lane):
         if _existing(folder):
+            if _signed_in_since(source, folder, lane):
+                _recopy(lane, source, folder)
             return environment
         staging = Path(tempfile.mkdtemp(prefix=".%s-" % lane, dir=folder.parent))
         try:
@@ -269,3 +333,20 @@ def prepare(lane: str, base: str) -> Dict[str, str]:
 def prepare_all(base: str, lanes: Iterable[str] = BOARD_LANES) -> Dict[str, Dict[str, str]]:
     """Prepare a batch before its first Chrome starts, preserving site order."""
     return {lane: prepare(lane, base) for lane in dict.fromkeys(lanes)}
+
+
+def own_profile(settings: Settings, lane: str) -> Settings:
+    """`settings` on the site's own browser profile, the one the pipeline and the dashboard hand its bot.
+
+    Run by hand, a bot would otherwise open the main profile that Naukri, Morrow Connections and Studio
+    share. The site profile is prepared here, seeded once from the main one so existing sign-ins carry over.
+    """
+    base = (settings.browser_profile_dir or "").strip()
+    if not base or Path(base).name == lane:
+        return settings
+    try:
+        folder = prepare(lane, base).get("BROWSER_PROFILE_DIR")
+    except (OSError, ValueError) as exc:
+        logger.warning("Using the main browser profile: the %s profile could not be prepared (%s)", lane, exc)
+        return settings
+    return dataclasses.replace(settings, browser_profile_dir=folder) if folder else settings

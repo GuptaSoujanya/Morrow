@@ -269,3 +269,69 @@ def test_default_prepare_all_creates_all_four_independent_board_sessions(source)
     all_envs = lanes.prepare_all(str(source))
     assert tuple(all_envs) == lanes.BOARD_LANES
     assert len({value["BROWSER_PROFILE_DIR"] for value in all_envs.values()}) == len(lanes.BOARD_LANES)
+
+
+def test_a_bot_run_by_hand_moves_to_its_own_site_profile(source):
+    from common.models import Settings
+
+    moved = lanes.own_profile(Settings(browser_profile_dir=str(source)), "hirist")
+    assert moved.browser_profile_dir == str(destination(source))
+    assert (destination(source) / "chrome" / "Default" / "Cookies").read_text() == "synthetic closed session"
+    # Already in its own profile: what the dashboard, the pipeline and the containers hand it.
+    assert lanes.own_profile(moved, "hirist") is moved
+    unset = Settings(browser_profile_dir="")
+    assert lanes.own_profile(unset, "hirist") is unset
+
+
+def _signed_in(folder, records):
+    connections.write_metadata(folder, {site: {"state": state, "last_verified_at": when}
+                                        for site, (state, when) in records.items()})
+
+
+def _lane(source, when="2026-12-07T16:10:53+00:00"):
+    folder = destination(source)
+    (folder / "chrome" / "Default").mkdir(parents=True)
+    (folder / "chrome" / "Default" / "Cookies").write_text("the site profile's own session")
+    _signed_in(folder, {"hirist": ("connected", when)})
+    return folder
+
+
+def _leftovers(folder):
+    return [path.name for path in folder.parent.iterdir() if path.name.startswith(".hirist-")]
+
+
+def test_a_later_main_browser_sign_in_reaches_the_existing_site_profile_once(source, monkeypatch):
+    folder = _lane(source)
+    _signed_in(source, {"hirist": ("connected", "2026-12-08T04:30:00+00:00")})
+    lanes.prepare("hirist", str(source))
+    assert (folder / "chrome" / "Default" / "Cookies").read_text() == "synthetic closed session"
+    assert connections.managed_profile(str(folder))
+    assert _leftovers(folder) == []
+    monkeypatch.setattr(lanes, "_seed", lambda *_: pytest.fail("The site profile already holds that sign-in"))
+    lanes.prepare("hirist", str(source))
+
+
+@pytest.mark.parametrize("main", [
+    {},
+    {"hirist": ("connected", "2026-12-07T16:10:53+00:00")},
+    {"hirist": ("connected", "2026-12-06T09:00:00Z")},
+    {"hirist": ("connected", "not a time")},
+    {"hirist": ("needs_sign_in", "2026-12-08T04:30:00+00:00")},
+    {"instahyre": ("connected", "2026-12-08T04:30:00+00:00")},
+])
+def test_the_site_profile_is_kept_without_a_later_main_sign_in_to_that_site(source, monkeypatch, main):
+    folder = _lane(source)
+    _signed_in(source, main)
+    monkeypatch.setattr(lanes, "_seed", lambda *_: pytest.fail("Nothing newer to copy"))
+    lanes.prepare("hirist", str(source))
+    assert (folder / "chrome" / "Default" / "Cookies").read_text() == "the site profile's own session"
+
+
+@pytest.mark.parametrize("open_browser", ["main", "site"])
+def test_a_later_main_sign_in_waits_while_either_browser_is_open(source, open_browser):
+    folder = _lane(source)
+    _signed_in(source, {"hirist": ("connected", "2026-12-08T04:30:00+00:00")})
+    ((source if open_browser == "main" else folder) / "chrome" / "SingletonLock").write_text("unknown owner")
+    lanes.prepare("hirist", str(source))
+    assert (folder / "chrome" / "Default" / "Cookies").read_text() == "the site profile's own session"
+    assert _leftovers(folder) == []

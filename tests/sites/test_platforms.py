@@ -53,7 +53,7 @@ def test_instahyre_cards_keep_the_company_blurb_as_description():
 
 
 def test_search_pages_follow_each_boards_address_scheme():
-    assert pf.search_url(HIRIST, "LLM evaluation") == "https://www.hirist.tech/search/llm-evaluation"
+    assert pf.search_url(HIRIST, "LLM evaluation") == "https://www.hirist.com/search/llm-evaluation"
     assert pf.search_url(INSTAHYRE, "AI Engineer") == "https://www.instahyre.com/ai-engineer-jobs/"
 
 
@@ -97,7 +97,7 @@ def board_page(monkeypatch, tmp_path):
     monkeypatch.setattr(pf, "answer_form", lambda *a: state["form"])
     monkeypatch.setattr(ext, "_page_text", lambda driver: "AI Engineer at Acme")
     monkeypatch.setattr(ext, "_control_text", lambda control: control)
-    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.tech/j/acme-ai-engineer-1")
+    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.com/j/acme-ai-engineer-1")
     monkeypatch.setattr(ext, "return_to", lambda *a: None)
     monkeypatch.setattr(pf, "_names_from_page", lambda *a: None)
 
@@ -114,7 +114,7 @@ def _settings(tmp_path, **values):
 
 
 def _job(number="1"):
-    return JobPosting(job_id="hirist:%s" % number, url="https://www.hirist.tech/j/acme-ai-engineer-%s" % number,
+    return JobPosting(job_id="hirist:%s" % number, url="https://www.hirist.com/j/acme-ai-engineer-%s" % number,
                       title="AI Engineer", company="Acme")
 
 
@@ -220,7 +220,7 @@ def test_a_board_run_applies_up_to_the_limit_without_touching_naukri_quota(board
     ledger.close()
     text = report.build_report(settings, date.today())
     assert "- Applied: 0 on Naukri, 2 on other job boards, 0 on company sites" in text
-    assert "| Hirist | [job](https://www.hirist.tech/j/acme-ai-engineer-1) |" in text
+    assert "| Hirist | [job](https://www.hirist.com/j/acme-ai-engineer-1) |" in text
 
 
 def test_a_signed_out_board_stops_before_collecting(board_page, tmp_path, monkeypatch):
@@ -242,7 +242,7 @@ def test_a_similar_job_called_applied_scientist_is_not_an_applied_marker():
 
 def test_the_job_page_title_gives_the_real_company():
     class _Titled:
-        title = "LLM Engineer - RAG/Prompt Engineering - HiringBlaze | hirist.tech"
+        title = "LLM Engineer - RAG/Prompt Engineering - HiringBlaze | hirist.com"
 
     job = JobPosting(job_id="hirist:1", url="u", title="RAG/Prompt Engineering", company="LLM Engineer")
     pf._names_from_page(_Titled(), HIRIST, job)
@@ -308,7 +308,7 @@ def test_without_a_way_to_reopen_the_browser_the_board_stops(board_page, tmp_pat
 def test_hirists_applied_address_counts_as_applied(monkeypatch):
     monkeypatch.setattr(pf, "shows_applied", lambda driver, board: False)
     monkeypatch.setattr(pf, "_field_labels", lambda driver: set())
-    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.tech/job/applied?jobId=1677301")
+    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.com/job/applied?jobId=1677301")
     assert pf._wait_after_click(_Driver(), HIRIST, ["board"], 1.0, set()) == "applied"
 
 
@@ -458,7 +458,8 @@ def test_a_signed_out_board_gets_its_profile_created_and_tracked_in_memory(monke
     from sites_bot import browser_agent, platforms, profile_agent
 
     board = platforms.BOARDS["hirist"]
-    sessions = iter([True, True, False])  # signed out twice, signed in once the agent has run
+    # signed out on the page and again after a reload, twice; signed in once the agent has run
+    sessions = iter([True, True, True, True, False])
     monkeypatch.setattr(platforms, "safe_get", lambda driver, url: True)
     monkeypatch.setattr(platforms, "signed_out", lambda driver, b: next(sessions))
     monkeypatch.setattr(platforms.time, "sleep", lambda s: None)
@@ -468,7 +469,7 @@ def test_a_signed_out_board_gets_its_profile_created_and_tracked_in_memory(monke
 
     def run_agent(driver, settings, prompt, workdir, files=(), system=""):
         prompts.append(prompt)
-        notes = "Account created. Profile at https://www.hirist.tech/profile/me" if len(prompts) == 1 else "saved"
+        notes = "Account created. Profile at https://www.hirist.com/profile/me" if len(prompts) == 1 else "saved"
         return browser_agent.AgentRun(report={"status": "done", "why": "", "notes": notes,
                                               "sections": [{"name": "About", "action": "already_ok",
                                                             "after": "Verified profile"}]},
@@ -481,7 +482,7 @@ def test_a_signed_out_board_gets_its_profile_created_and_tracked_in_memory(monke
     assert platforms.update_profile(object(), board, settings, None, create=True)
     assert "create the account" in prompts[0] and "Do not apply to any job" in prompts[1]
     tracked = memory.load_profiles()["hirist"]
-    assert tracked["url"] == "https://www.hirist.tech/profile/me"
+    assert tracked["url"] == "https://www.hirist.com/profile/me"
     assert tracked["created_at"] and tracked["last_action"] == memory.PROFILE_UPDATED
     assert [h["action"] for h in tracked["history"]] == [memory.PROFILE_CREATED, memory.PROFILE_UPDATED]
 
@@ -502,6 +503,44 @@ def test_every_board_is_its_own_bot(monkeypatch):
         assert seen == [(["-v", "--profile-only"], bot.BOARD)]
 
 
+def test_a_board_that_restores_its_session_on_the_first_page_is_signed_in(monkeypatch):
+    """Hirist answers a new browser's first visit with its Login page and shows the job feed on the next."""
+    shown, loads = [["Login"], []], []
+    monkeypatch.setattr(pf, "_controls", lambda driver, pattern: shown.pop(0))
+    monkeypatch.setattr(pf, "safe_get", lambda driver, url: loads.append(url) or True)
+    monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
+    assert pf.still_signed_out(object(), HIRIST, HIRIST.home) is False
+    assert loads == [HIRIST.home]
+    shown[:] = [["Login"], ["Login"]]
+    assert pf.still_signed_out(object(), HIRIST, HIRIST.home) is True
+
+
+def test_a_run_started_by_hand_opens_each_board_in_its_own_browser_profile(tmp_path, monkeypatch):
+    """Not the main profile Naukri, Morrow Connections and Studio share, and not one Chrome for every board."""
+    from types import SimpleNamespace
+    from common import answers, browser, ledger as ledger_module, llm, profile as profile_module
+    from common import resume as resume_module, run as run_module
+    from common.browser import BrowserError
+
+    main = tmp_path / "browser" / "naukri"
+    monkeypatch.setenv("BROWSER_PROFILE_DIR", str(main))
+    monkeypatch.setattr(profile_module, "load_profile", lambda settings: Profile(full_name="T"))
+    monkeypatch.setattr(run_module, "keep_log", lambda settings, name: None)
+    monkeypatch.setattr(ledger_module, "open_ledger", lambda settings: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(llm, "build_client", lambda settings: None)
+    monkeypatch.setattr(answers, "AnswerEngine", lambda *args: None)
+    monkeypatch.setattr(resume_module, "build_base_pdf", lambda settings: None)
+    opened = []
+
+    def no_browser(settings):
+        opened.append(settings.browser_profile_dir)
+        raise BrowserError("no browser in tests")
+
+    monkeypatch.setattr(browser, "create_driver", no_browser)
+    assert pf.main(["--site", "hirist", "--site", "instahyre", "--dry-run"]) == run_module.EXIT_FAILED
+    assert opened == [str((tmp_path / "browser" / "lanes" / name).resolve()) for name in ("hirist", "instahyre")]
+
+
 def test_one_board_bot_has_no_site_flag():
     args = pf.parse_args(["--limit", "3"], only=pf.BOARDS["hirist"])
     assert args.limit == 3 and not hasattr(args, "site")
@@ -512,18 +551,18 @@ def test_one_board_bot_has_no_site_flag():
 def test_the_hirist_profile_lives_at_myprofile():
     """hirist.tech/profile answers a nginx 504 after a minute for a signed-in person; the jobfeed's own
     "Update" links point at /myprofile, which opens in seconds."""
-    assert HIRIST.profile_url == "https://www.hirist.tech/myprofile"
+    assert HIRIST.profile_url == "https://www.hirist.com/myprofile"
 
 
 def test_the_hirist_profile_is_also_read_on_its_registration_steps():
     """My Profile shows roles, education and projects; the About text, skills used, resume and work
     preferences are only on the registration steps, which the verifier reads after it."""
     assert len(HIRIST.profile_pages) == 4
-    assert all(url.startswith("https://www.hirist.tech/registration/add") for url in HIRIST.profile_pages)
+    assert all(url.startswith("https://www.hirist.com/registration/add") for url in HIRIST.profile_pages)
 
 
 def test_hirist_salary_is_not_the_location():
-    job = pf.card_to_job(HIRIST, 'https://www.hirist.tech/j/acme-engineer-1234', 'Acme - AI Engineer',
+    job = pf.card_to_job(HIRIST, 'https://www.hirist.com/j/acme-engineer-1234', 'Acme - AI Engineer',
                          ['Acme - AI Engineer', '12-15 LPA', '3 - 5 yrs', 'Pune', 'Python'])
     assert job.location == 'Pune'
     assert '12-15 LPA' not in job.tags
@@ -549,11 +588,11 @@ def test_a_tick_or_icon_around_applied_still_shows_the_job_applied():
 def test_search_pages_are_turned_until_one_adds_nothing(monkeypatch):
     opened = []
     on_page = {
-        "https://www.hirist.tech/jobfeed": ["f1"],
-        "https://www.hirist.tech/search/ai-engineer": ["a1", "a2"],
-        "https://www.hirist.tech/search/ai-engineer?page=2": ["a2", "a3"],
-        "https://www.hirist.tech/search/ai-engineer?page=3": ["a3"],
-        "https://www.hirist.tech/search/ai-engineer?page=4": ["a9"],
+        "https://www.hirist.com/jobfeed": ["f1"],
+        "https://www.hirist.com/search/ai-engineer": ["a1", "a2"],
+        "https://www.hirist.com/search/ai-engineer?page=2": ["a2", "a3"],
+        "https://www.hirist.com/search/ai-engineer?page=3": ["a3"],
+        "https://www.hirist.com/search/ai-engineer?page=4": ["a9"],
     }
     monkeypatch.setattr(pf, "safe_get", lambda driver, url: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
@@ -584,7 +623,7 @@ def test_a_form_whose_last_next_sent_the_application_counts_as_submitted(monkeyp
     """Hirist's final Next lands on /job/applied with no Submit button anywhere."""
     from types import SimpleNamespace
 
-    urls = iter(["https://www.hirist.tech/job/1680685/screening?", "https://www.hirist.tech/job/applied?jobId=1680685"])
+    urls = iter(["https://www.hirist.com/job/1680685/screening?", "https://www.hirist.com/job/applied?jobId=1680685"])
     monkeypatch.setattr(ext, "_current_url", lambda driver: next(urls))
     monkeypatch.setattr(ext, "long_answer_writer", lambda *a: None)
     monkeypatch.setattr(ext, "settled_fields", lambda driver, settle_s=None: [])
@@ -605,7 +644,7 @@ def test_a_form_whose_last_next_sent_the_application_counts_as_submitted(monkeyp
 def test_a_form_still_on_its_page_with_no_submit_needs_a_person(monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.tech/job/1680685/screening?")
+    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.com/job/1680685/screening?")
     monkeypatch.setattr(ext, "long_answer_writer", lambda *a: None)
     monkeypatch.setattr(ext, "settled_fields", lambda driver, settle_s=None: [])
     monkeypatch.setattr(ext, "application_fields", lambda fields: [])
@@ -765,7 +804,7 @@ def test_a_board_without_city_addresses_ignores_the_locations(monkeypatch):
     monkeypatch.setattr(pf, "_scroll", lambda d: None)
     monkeypatch.setattr(pf, "read_cards", lambda d, board: [])
     pf.collect(_Driver(), HIRIST, ["AI Engineer"], 50, pages=1, locations=["Pune"])
-    assert opened == ["https://www.hirist.tech/jobfeed", "https://www.hirist.tech/search/ai-engineer"]
+    assert opened == ["https://www.hirist.com/jobfeed", "https://www.hirist.com/search/ai-engineer"]
 
 
 @pytest.mark.parametrize("city, slug", [("Pune", "pune"), ("Delhi (NCR)", "delhi"), ("Gurugram", "gurgaon"),
@@ -916,7 +955,7 @@ def test_a_board_form_is_read_once_it_has_finished_drawing(monkeypatch):
     from types import SimpleNamespace
 
     looked = []
-    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.tech/job/1680509/screening?")
+    monkeypatch.setattr(ext, "_current_url", lambda driver: "https://www.hirist.com/job/1680509/screening?")
     monkeypatch.setattr(ext, "long_answer_writer", lambda *a: None)
     monkeypatch.setattr(ext, "settled_fields", lambda driver, settle_s=None: looked.append(1) or [
         SimpleNamespace(question="Years of experience in NODE.JS?", name="", value=""),

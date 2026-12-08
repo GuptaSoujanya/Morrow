@@ -757,7 +757,7 @@ def board_name(key: str) -> str:
 
 #: A job id is the posting's own link whenever the board gave none of its own. Splitting such an id on
 #: ":" the way a prefixed id is split would invent a board called "https", so the host names it instead.
-_BOARD_HOSTS = {"naukri.com": "naukri", "hirist.tech": "hirist", "instahyre.com": "instahyre",
+_BOARD_HOSTS = {"naukri.com": "naukri", "hirist.com": "hirist", "hirist.tech": "hirist", "instahyre.com": "instahyre",
                 "cutshort.io": "cutshort", "wellfound.com": "wellfound", "ycombinator.com": "startups"}
 
 

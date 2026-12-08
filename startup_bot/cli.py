@@ -323,26 +323,6 @@ def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any
     return counts
 
 
-def own_browser(settings: Settings) -> Settings:
-    """This bot's own browser profile (lanes/startups), so it never waits on Naukri's open browser.
-
-    The pipeline and the dashboard already hand it that profile; run by hand it is prepared here,
-    seeded once from the main profile so existing Google sign-ins carry over.
-    """
-    from common import browser_lanes
-
-    base = (settings.browser_profile_dir or "").strip()
-    if not base or Path(base).name == "startups":
-        return settings
-    try:
-        overrides = browser_lanes.prepare("startups", base)
-    except (OSError, ValueError) as exc:
-        logger.warning("Using the main browser profile: the startup lane could not be prepared (%s)", exc)
-        return settings
-    folder = overrides.get("BROWSER_PROFILE_DIR")
-    return replace(settings, browser_profile_dir=folder) if folder else settings
-
-
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python3 -m startup_bot", description=__doc__.split("\n\n")[0])
     parser.add_argument("--limit", type=int, help="how many startup jobs to apply to (default PLATFORM_LIMIT)")
@@ -358,7 +338,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    from common import config, ledger as ledger_module, llm, profile as profile_module, report
+    from common import browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common.answers import AnswerEngine
     from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, configure_logging, keep_log, outside_run_window
 
@@ -379,7 +359,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.info("Not applying now: %s. Pass --ignore-window to run anyway.", closed)
             return EXIT_OK
     keep_log(settings, "startups")
-    settings = own_browser(settings)
+    settings = browser_lanes.own_profile(settings, "startups")
     ledger = ledger_module.open_ledger(settings)
     client = llm.build_client(settings)
     engine = AnswerEngine(ledger, client, profile, settings)

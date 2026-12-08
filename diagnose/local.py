@@ -137,7 +137,7 @@ def read_applications(paths_: Iterable[Path]) -> Tuple[List[Dict[str, Any]], Dic
 _NAUKRI_SOURCES = ("search", "recommended", "nvite")
 #: A job id is the posting's own link whenever the board gave none of its own, so the host names the
 #: board; anything else was applied to on the employer's own site.
-_BOARD_HOSTS = ("naukri.com", "hirist.tech", "instahyre.com", "cutshort.io", "wellfound.com")
+_BOARD_HOSTS = ("naukri.com", "hirist.com", "hirist.tech", "instahyre.com", "cutshort.io", "wellfound.com")
 
 
 def channel(record: Dict[str, Any]) -> str:
