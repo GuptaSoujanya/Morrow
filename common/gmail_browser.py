@@ -210,6 +210,20 @@ class GmailDrafts:
         except TimeoutException as exc:
             raise DraftVerificationError('The saved draft or résumé did not pass verification. Review Gmail Drafts.') from exc
 
+    def open_verified(self, match, subject, body, filename, recipient):
+        """Open a saved draft from the search results and check it word for word.
+
+        A draft that fails the check is closed again unchanged before the error is raised, so it
+        stays in Drafts for review and the next draft of the run can start.
+        """
+        match.click()
+        self.wait(lambda _: self.visible('input[name=subjectbox]'))
+        try:
+            self.wait_verified(subject, body, filename, recipient)
+        except DraftVerificationError:
+            self.close_compose()
+            raise
+
     def insert_pitch(self, message, body):
         """Type above the native signature, preserving its links and formatting."""
         signature_text = message.get_attribute('innerText') or ''
@@ -242,9 +256,7 @@ class GmailDrafts:
         if matches:
             if not re.search(r'\bDraft\b', matches[0].text):
                 raise DraftVerificationError('A matching message already exists outside Drafts; review it before retrying.')
-            matches[0].click()
-            self.wait(lambda _: self.visible('input[name=subjectbox]'))
-            self.wait_verified(subject, body, filename, row['recipient'])
+            self.open_verified(matches[0], subject, body, filename, row['recipient'])
             self.close_compose()
             return self.driver.current_url
         if uncertain:
@@ -270,9 +282,7 @@ class GmailDrafts:
         matches = self.search(subject, row['recipient'])
         if len(matches) != 1 or not re.search(r'\bDraft\b', matches[0].text):
             raise DraftVerificationError('Gmail has not confirmed one saved draft. Review it before retrying.')
-        matches[0].click()
-        self.wait(lambda _: self.visible('input[name=subjectbox]'))
-        self.wait_verified(subject, body, filename, row['recipient'])
+        self.open_verified(matches[0], subject, body, filename, row['recipient'])
         self.close_compose()
         return self.driver.current_url
 
@@ -296,9 +306,7 @@ class GmailDrafts:
         matches = self.search(subject, row['recipient'])
         if len(matches) != 1 or not re.search(r'\bDraft\b', matches[0].text):
             raise DraftVerificationError('The saved draft could not be found on its own in Gmail. Review Drafts and Sent; nothing was sent.')
-        matches[0].click()
-        self.wait(lambda _: self.visible('input[name=subjectbox]'))
-        self.wait_verified(subject, body, filename, row['recipient'])
+        self.open_verified(matches[0], subject, body, filename, row['recipient'])
         self.check_account()
         subjects = self.visible('input[name=subjectbox]')
         if len(subjects) != 1:

@@ -406,6 +406,25 @@ def test_a_draft_stopped_by_another_open_compose_window_is_tried_again(setup):
     assert calls == [False] and outreach.records(settings.db_path)[0]['state'] == 'gmail'
 
 
+def test_a_saved_draft_that_fails_its_check_is_closed_so_the_next_draft_can_start(setup):
+    from common.gmail_browser import DraftVerificationError, GmailDrafts
+    settings, _, _ = setup
+    row = prepare(setup)
+    gmail = GmailDrafts(settings, settings.google_email)
+    opened, closed = [], []
+    gmail.search = lambda *args, **kwargs: [SimpleNamespace(text='Draft  AI Engineer application', click=lambda: opened.append(1))]
+    gmail.wait = lambda condition, seconds=30: True
+    def fails(*args):
+        raise DraftVerificationError('The saved draft or résumé did not pass verification. Review Gmail Drafts.')
+    gmail.wait_verified = fails
+    gmail.close_compose = lambda: closed.append(1)
+    with pytest.raises(DraftVerificationError):
+        gmail.save(row, uncertain=True)
+    with pytest.raises(DraftVerificationError):
+        gmail.send(row)
+    assert opened == [1, 1] and closed == [1, 1] and gmail.sent_clicked is False
+
+
 def test_google_browser_requires_managed_session_with_same_verified_sender(setup):
     from common.gmail_browser import available
     from common.connections import mark_managed, write_metadata
