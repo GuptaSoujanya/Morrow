@@ -13,6 +13,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -553,6 +554,67 @@ def _flat(text: str) -> str:
     return " ".join((text or "").split()).casefold()
 
 
+_PAGE_URL = re.compile(r"Page URL:\s*(\S+)")
+#: A snapshot the browser server saved to the run folder instead of putting it in its reply.
+_SNAPSHOT_FILE = re.compile(r"\]\(\./(page-[\w.-]+\.yml)\)")
+SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _host(url: str) -> str:
+    host = (urlparse(url or "").hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def quote_after_submit(workdir: Optional[Path], quote: str, url: str) -> bool:
+    """The confirmation in the browser's own reply to the agent, on this site, after this task's Submit click.
+
+    Some forms show their receipt only for a moment: Wix's "Thanks for submitting!" is gone a few seconds
+    after Submit, so the page no longer says it when the report is read. Every browser reply in the
+    transcript holds the page as the browser server saw it, with its address, or links the snapshot it
+    saved to the run folder (SuccessFactors' long pages). The agent writes only its own text, never
+    those replies or snapshots, and a receipt shown before this task's Submit click proves nothing.
+    """
+    from .application_brain import remember_refs, reply_text, submit_action
+
+    wanted = _flat(quote)
+    pieces = [piece for piece in re.split(r"(?<=[.!?])\s+", wanted) if piece]
+    host = _host(url)
+    path = Path(workdir) / "transcript.jsonl" if workdir else None
+    if len(wanted) < MIN_QUOTE_CHARS or not host or path is None or not path.is_file():
+        return False
+    clicked = False
+    refs: Dict[str, str] = {}
+    shown = ""  # the page the browser last reported; a search of the page (browser_find) does not repeat it
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        message = event.get("message") if isinstance(event, dict) else None
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for block in message["content"]:
+            if submit_action(block, url, refs):
+                clicked = True
+            elif isinstance(block, dict) and block.get("type") == "tool_result":
+                text = reply_text(block)
+                page = _PAGE_URL.search(text)
+                shown = page.group(1) if page else shown
+                for name in _SNAPSHOT_FILE.findall(text):
+                    snapshot = Path(workdir) / name
+                    try:
+                        if snapshot.is_file() and snapshot.stat().st_size <= SNAPSHOT_MAX_BYTES:
+                            text += "\n" + snapshot.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        pass
+                # A snapshot splits the receipt into its heading and paragraph: each sentence must be there.
+                if (clicked and event.get("type") == "user" and not block.get("is_error")
+                        and _host(shown) == host and all(piece in _flat(text) for piece in pieces)):
+                    return True
+                remember_refs(refs, text)
+    return False
+
+
 def quote_on_page(driver: Any, quote: str, allowed_handles: Optional[List[str]] = None) -> bool:
     """Read only this task's tabs; an older application's receipt cannot prove this send."""
     from .external import _page_text
@@ -635,6 +697,10 @@ def to_result(driver: Any, run: AgentRun, previous: Any, dry_run: bool) -> Any:
         elif confirmation_words(quote) and quote_on_page(driver, quote, report.get('_confirmation_handles')):
             result.status = ApplyStatus.APPLIED_EXTERNAL
             result.detail = "submitted by the browser agent; the site says: %s" % quote
+        elif confirmation_words(quote) and quote_after_submit(run.workdir, quote, result.url):
+            result.status = ApplyStatus.APPLIED_EXTERNAL
+            result.detail = ("submitted by the browser agent; after Submit the site said: %s (gone from the page "
+                             "when it was checked; the browser's reply to the agent shows it)" % quote)
         elif said:
             # It reports a submit it never made when the page already said applied.
             result.status = ApplyStatus.ALREADY_APPLIED

@@ -1596,6 +1596,35 @@ def test_a_real_receipt_still_counts_after_a_separate_previous_error_message():
     assert ext.confirmation_words("Previous upload failed. Your application has been submitted.")
 
 
+@pytest.mark.parametrize("text", ["Thanks for submitting!",
+                                  "Congratulations! Your application has successfully been submitted.",
+                                  "Your application for Software Engineer has been submitted."])
+def test_wix_and_workday_receipts_are_confirmations(text):
+    assert ext.confirmation_words(text)
+
+
+def test_an_upload_a_form_replaced_while_it_settled_is_found_again_on_any_site(tmp_path):
+    class DetachedFile(_Control):
+        def get_attribute(self, name):
+            raise StaleElementReferenceException("the form re-rendered this upload input")
+
+        def send_keys(self, text):
+            raise StaleElementReferenceException("the form re-rendered this upload input")
+
+    stale = DetachedFile("file", "Resume", required=True, name="resume", accept=".pdf")
+    fresh = _Control("file", "Resume", required=True, name="resume", accept=".pdf")
+    page = _Page("https://jobs.dover.com/kestra/720524c6", fields=[stale])
+    browser = _browser(page)
+    old_fields = ext.discover_fields(browser)
+    page.fields = [fresh]
+    pdf = _resume(tmp_path)
+
+    result = ext.fill_form(browser, old_fields, PROFILE, _Engine(), pdf)
+
+    assert result.resume_attached and result.missing == []
+    assert fresh.value == str(pdf.resolve())
+
+
 def test_yc_reacquires_the_resume_input_after_location_replaces_it(tmp_path):
     class DetachedFile(_Control):
         def get_attribute(self, name):

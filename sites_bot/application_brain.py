@@ -44,6 +44,7 @@ def submission_click_recorded(workdir, application_url=''):
     path = Path(workdir) / 'transcript.jsonl'
     if not path.is_file():
         return False
+    refs = {}
     for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
         try:
             event = json.loads(line)
@@ -55,22 +56,57 @@ def submission_click_recorded(workdir, application_url=''):
         if not isinstance(message, dict) or not isinstance(message.get('content'), list):
             continue
         for block in message['content']:
-            if not isinstance(block, dict) or block.get('type') != 'tool_use':
-                continue
-            name = str(block.get('name', ''))
-            arguments = block.get('input') or {}
-            value = json.dumps(arguments)
-            # YC's exact role link opens the application dialog; it cannot send it.
-            # Keep every other Apply/Submit/Send action conservative, including
-            # unknown button descriptions and script-based actions. Never clear an
-            # agent's own submission_attempted=true or an earlier uncertain record.
-            if (_yc_role_page(application_url) and 'browser_click' in name and isinstance(arguments, dict)
-                    and str(arguments.get('element', '')).strip().casefold() == 'apply to role link'):
-                continue
-            if ('browser_click' in name or 'browser_press_key' in name or 'browser_run_code' in name
-                    or 'browser_evaluate' in name) and re.search(r'\b(submit|send|apply)\b', value, re.I):
+            if submit_action(block, application_url, refs):
                 return True
+            if isinstance(block, dict) and block.get('type') == 'tool_result':
+                remember_refs(refs, reply_text(block))
     return False
+
+
+_REF = re.compile(r'(?:f\d+)?e\d+')
+_REF_LINE = re.compile(r'^.*\[ref=((?:f\d+)?e\d+)\].*$', re.M)
+
+
+def reply_text(block):
+    """The text of one tool result: what the browser server sent back to the agent."""
+    content = block.get('content')
+    if isinstance(content, list):
+        return '\n'.join(str(item.get('text', '')) for item in content
+                         if isinstance(item, dict) and item.get('type') == 'text')
+    return content if isinstance(content, str) else ''
+
+
+def remember_refs(refs, text):
+    """Note what each element ref on the page is ('- button "Submit" [ref=e1515]'), newest page first."""
+    for match in _REF_LINE.finditer(text or ''):
+        refs[match.group(1)] = match.group(0)
+
+
+def submit_action(block, application_url='', refs=None):
+    """Whether one transcript block is the agent's click (or key press or script) that may send the application.
+
+    refs maps the page's element refs to their snapshot lines (remember_refs): Playwright MCP 0.0.83 names
+    the clicked element by its ref alone ({"target": "e1515"}), and only the page says that it is Submit.
+    """
+    if not isinstance(block, dict) or block.get('type') != 'tool_use':
+        return False
+    name = str(block.get('name', ''))
+    arguments = block.get('input') or {}
+    value = json.dumps(arguments)
+    if isinstance(arguments, dict):
+        for key in ('target', 'ref'):
+            ref = str(arguments.get(key) or '')
+            if _REF.fullmatch(ref):
+                value += ' ' + (refs or {}).get(ref, '')
+    # YC's exact role link opens the application dialog; it cannot send it.
+    # Keep every other Apply/Submit/Send action conservative, including
+    # unknown button descriptions and script-based actions. Never clear an
+    # agent's own submission_attempted=true or an earlier uncertain record.
+    if (_yc_role_page(application_url) and 'browser_click' in name and isinstance(arguments, dict)
+            and str(arguments.get('element', '')).strip().casefold() == 'apply to role link'):
+        return False
+    return bool(('browser_click' in name or 'browser_press_key' in name or 'browser_run_code' in name
+                 or 'browser_evaluate' in name) and re.search(r'\b(submit|send|apply)\b', value, re.I))
 
 
 def observe(url, text):

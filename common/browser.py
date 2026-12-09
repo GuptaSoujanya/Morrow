@@ -5,7 +5,9 @@ import math
 import os
 import platform
 import random
+import re
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -13,10 +15,12 @@ from typing import List, Optional
 
 from requests.exceptions import RequestException
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from urllib3.exceptions import HTTPError as Urllib3Error, ReadTimeoutError
+from selenium.common.exceptions import InvalidSessionIdException, TimeoutException, WebDriverException
 from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.driver_finder import DriverFinder
 from selenium.webdriver.edge.service import Service as EdgeService
+from selenium.webdriver.remote.command import Command
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.remote.webelement import WebElement
 from webdriver_manager.chrome import ChromeDriverManager
@@ -178,7 +182,81 @@ def _edge_options(
     return options
 
 
+#: How long one chromedriver command may take. Selenium waits forever by default, so a careers page
+#: that hung Chrome's renderer (Microsoft's did) stopped a whole run for good. Twice the page-load
+#: limit, so a slow page still ends in Chrome's own timeout first.
+COMMAND_TIMEOUT_S = 120
+
+
+def _bound_commands(driver: WebDriver) -> None:
+    """Give every command COMMAND_TIMEOUT_S; after one gets no answer, treat the browser as gone.
+
+    urllib3's own timeout error got past every caller, so it becomes InvalidSessionIdException, the
+    error of a browser that closed, which every caller already handles (retry, or a new browser).
+    Every later command fails at once the same way: the form code catches each failure and tries the
+    next command, and at COMMAND_TIMEOUT_S apiece one hung careers page (Microsoft's) held a run for an
+    hour. Quitting then ends the hung Chrome, which would otherwise keep its profile locked against the
+    new browser. Other connection errors are left exactly as they were.
+    """
+    executor = getattr(driver, "command_executor", None)
+    config = getattr(executor, "_client_config", None)
+    if config is None:
+        return
+    config.timeout = COMMAND_TIMEOUT_S
+    send = executor.execute
+    hung: List[str] = []
+
+    def execute(command, params):
+        if hung:
+            if command == Command.QUIT:
+                _end_hung_chrome(driver)
+            raise InvalidSessionIdException("the browser stopped answering (no answer to %s within %d s); open a "
+                                            "new one" % (hung[0], COMMAND_TIMEOUT_S))
+        try:
+            return send(command, params)
+        except Urllib3Error as exc:
+            if not isinstance(exc, ReadTimeoutError) and not isinstance(getattr(exc, "reason", None), ReadTimeoutError):
+                raise
+            hung.append(command)
+            raise InvalidSessionIdException("chromedriver gave no answer to %s within %d s; the page may have hung "
+                                            "the browser" % (command, COMMAND_TIMEOUT_S)) from exc
+
+    executor.execute = execute
+
+
+def _end_hung_chrome(driver: WebDriver, wait_s: float = 5.0) -> None:
+    """Stop the Chrome a hung page left running, by the PID its profile's SingletonLock names.
+
+    chromedriver still waits on the hung page, so it cannot close Chrome itself. Windows Chrome keeps
+    no SingletonLock link, so there the browser is left to chromedriver's own shutdown.
+    """
+    folder = ((getattr(driver, "capabilities", None) or {}).get("chrome") or {}).get("userDataDir") or ""
+    try:
+        owner = re.fullmatch(r"(.+)-([1-9][0-9]{0,9})", os.readlink(os.path.join(folder, "SingletonLock")))
+    except (OSError, ValueError):
+        return
+    from .connections import local_hostnames
+
+    if not owner or owner[1].casefold() not in local_hostnames():
+        return
+    pid = int(owner[2])
+    logger.warning("Ending the browser a page hung (PID %d) so a new one can open on its profile.", pid)
+    for sig in (signal.SIGTERM, os_compat.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.2)
+
+
 def _configure_driver(driver: WebDriver) -> WebDriver:
+    _bound_commands(driver)
     driver.set_page_load_timeout(60)
     driver.implicitly_wait(0)
     try:

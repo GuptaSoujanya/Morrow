@@ -106,6 +106,21 @@ def test_submission_tool_evidence_overrides_false_no_send_report(tmp_path):
     assert not brain.submission_click_recorded(tmp_path)
 
 
+def test_a_click_named_only_by_its_ref_is_read_from_the_page_the_browser_last_sent(tmp_path):
+    import json
+    page = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': [
+        {'type': 'text', 'text': '- button "Next" [ref=e12]\n- button "Submit application" [ref=e13]'}]}]}}
+    def click(ref):
+        return {'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'mcp__browser__browser_click', 'input': {'target': ref}}]}}
+    for ref, sent in (('e12', False), ('e13', True), ('e99', False)):
+        (tmp_path/'transcript.jsonl').write_text('\n'.join(json.dumps(event) for event in (page, click(ref))))
+        assert brain.submission_click_recorded(tmp_path) is sent, ref
+    # A ref clicked before any page named it says nothing about what it was.
+    (tmp_path/'transcript.jsonl').write_text('\n'.join(json.dumps(event) for event in (click('e13'), page)))
+    assert not brain.submission_click_recorded(tmp_path)
+
+
 def test_startup_jobs_get_the_startup_specialist():
     from types import SimpleNamespace
     from sites_bot import application_brain as brain

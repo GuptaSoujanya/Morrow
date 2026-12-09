@@ -66,6 +66,9 @@ QUESTION_HOLD_DAYS = 7
 #: Naukri's own per-account allowance, used for the "frees at" estimate when
 #: DAILY_QUOTA=0 leaves the bot without a ceiling of its own.
 NAUKRI_ACCOUNT_QUOTA = 50
+#: New browsers one run may open after its own closed or stopped answering, as the boards' runs may
+#: (sites_bot.platforms).
+MAX_BROWSER_RESTARTS = 2
 
 # Generic resume words that make terrible job-search keywords on their own.
 _WEAK_KEYWORDS = {
@@ -902,7 +905,15 @@ def run(
                     and company_site_tries < settings.external_apply_limit
                     and not llm.out_of_quota())
 
+        restarts = 0
         for scored in selected:
+            if not external_module.browser_answers(driver):
+                driver = _new_browser(driver, settings, restarts)
+                if driver is None:
+                    break
+                restarts += 1
+                if tailoring:
+                    resume_tab = _ResumeTab(driver)
             # The requested run limit covers both submission routes. Naukri's
             # smaller daily allowance can still leave room for company sites.
             if summary.applied + summary.applied_external >= wanted:
@@ -1250,6 +1261,38 @@ def _restore_base_resume(
         )
         return
     logger.info("Base resume restored on the profile: %s", pdf.name)
+
+
+def _new_browser(old: Any, settings: Settings, restarts: int) -> Optional[Any]:
+    """A new browser signed in to Naukri in place of one that closed or hung, or None to end the run.
+
+    A careers page can hang or crash Chrome. Without this, every job left in the run failed to open in
+    the dead browser, three tries each, and the run ended having applied to none of them.
+    """
+    from common import browser
+    from . import auth
+
+    if restarts >= MAX_BROWSER_RESTARTS:
+        logger.error("The browser closed or stopped answering again; stopping the run.")
+        return None
+    logger.warning("The browser closed or stopped answering; opening a new one and going on.")
+    try:
+        old.quit()
+    except Exception as exc:  # the old browser is already gone
+        logger.debug("Ignoring the closed browser's teardown error: %s", exc)
+    try:
+        driver = browser.create_driver(settings)
+    except Exception as exc:
+        logger.error("A new browser could not be started (%s); stopping the run.", exc)
+        return None
+    if not auth.ensure_logged_in(driver, settings).ok:
+        logger.error("The new browser is not signed in to Naukri; stopping the run.")
+        try:
+            driver.quit()
+        except Exception as exc:
+            logger.debug("Ignoring a teardown error: %s", exc)
+        return None
+    return driver
 
 
 class _NeedsHuman(Exception):

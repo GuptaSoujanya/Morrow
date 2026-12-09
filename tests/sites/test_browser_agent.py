@@ -396,6 +396,69 @@ def test_a_submit_without_its_confirmation_on_the_page_is_never_retried(claude, 
     assert not agent.should_take_over(settings, result)
 
 
+WIX = "Thanks for submitting!"
+
+
+def _transcript(workdir, *events):
+    (workdir / "transcript.jsonl").write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+
+
+def _click(ref):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "mcp__browser__browser_click", "input": {"target": ref}}]}}
+
+
+def _reply(text):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": text}]}]}}
+
+
+def _form(url=SITE, button="Submit"):
+    return _reply('### Page\n- Page URL: %s\n### Snapshot\n- button "%s" [ref=e171]' % (url, button))
+
+
+def _agent_says(text):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+FOUND = _reply("### Result\n- generic [ref=e329]: " + WIX)
+
+
+def test_a_receipt_shown_for_a_moment_counts_from_the_browsers_reply_after_submit(tmp_path):
+    # Wix resets its form a few seconds after Submit, so the page no longer says it.
+    _transcript(tmp_path, _form(), _click("e171"), FOUND)
+    report = {"status": "submitted", "confirmation": WIX}
+    result = agent.to_result(_Driver(), agent.AgentRun(report, tmp_path, 1), _stuck(), False)
+    assert result.status == ApplyStatus.APPLIED_EXTERNAL
+    assert "the browser's reply to the agent shows it" in result.detail
+
+
+def test_a_receipt_in_a_snapshot_the_browser_saved_to_the_run_folder_counts(tmp_path):
+    receipt = "Your application for Software Engineer has been submitted."
+    (tmp_path / "page-1.yml").write_text("- generic: " + receipt, encoding="utf-8")
+    saved = _reply("### Page\n- Page URL: %s\n### Snapshot\n- [Snapshot](./page-1.yml)" % SITE)
+    _transcript(tmp_path, _form(), _click("e171"), saved)
+    report = {"status": "submitted", "confirmation": receipt}
+    assert agent.to_result(_Driver(), agent.AgentRun(report, tmp_path, 1), _stuck(), False).status == \
+        ApplyStatus.APPLIED_EXTERNAL
+    # A link out of the run folder is not the browser server's snapshot.
+    outside = _reply("### Page\n- Page URL: %s\n- [Snapshot](./../page-1.yml)" % SITE)
+    _transcript(tmp_path, _form(), _click("e171"), outside)
+    assert agent.to_result(_Driver(), agent.AgentRun(report, tmp_path, 1), _stuck(), False).status == ApplyStatus.ERROR
+
+
+@pytest.mark.parametrize("events", [
+    (_form(), FOUND, _click("e171")),                        # shown before this task's Submit
+    (_form(), _click("e171"), _agent_says(WIX)),            # only the agent's own words
+    (_form("https://other.test/form"), _click("e171"), FOUND),  # another site
+    (_form(button="Next"), _click("e171"), FOUND),          # the click was not Submit
+], ids=["before-submit", "agent-text", "other-site", "not-submit"])
+def test_a_receipt_the_browser_did_not_show_after_submit_on_this_site_proves_nothing(tmp_path, events):
+    _transcript(tmp_path, *events)
+    report = {"status": "submitted", "confirmation": WIX}
+    result = agent.to_result(_Driver(), agent.AgentRun(report, tmp_path, 1), _stuck(), False)
+    assert result.status == ApplyStatus.ERROR
+
+
 def test_a_short_quote_proves_nothing(claude, settings, profile, job):
     claude.report = {"status": "submitted", "confirmation": "Thanks"}
     driver = _Driver({"site": "Thanks for visiting"})

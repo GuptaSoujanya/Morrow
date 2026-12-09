@@ -201,6 +201,13 @@ _CONFIRMED = (
     "thank you for your application",
     "thanks for your interest",
     "you have applied",
+    # Wix's form builder says this and nothing else, for a few seconds after Submit.
+    "thanks for submitting",
+    "thank you for submitting",
+    # Workday: "Congratulations! Your application has successfully been submitted."
+    "successfully been submitted",
+    # SuccessFactors: "Your application for Software Engineer has been submitted."
+    "has been submitted",
 )
 _CONFIRM_URL_WORDS = ("confirmation", "thank", "success", "submitted", "applied")
 
@@ -1593,7 +1600,13 @@ def fill_form(
             if _COVER.search(hint) and not for_resume:
                 (outcome.missing if item.required else outcome.skipped).append(label or "Cover letter")
             elif resume_pdf is not None and resume_pdf.is_file() and (for_resume or not label or "pdf" in item.accept.lower()):
-                if attach_file(driver, item.element, resume_pdf):
+                attached = attach_file(driver, item.element, resume_pdf)
+                if not attached:
+                    # A React form can replace its upload field while it settles (Dover's did): attach once
+                    # more to the field with the same identity, never to another one.
+                    again = _current_upload(driver, item)
+                    attached = again is not item and attach_file(driver, again.element, resume_pdf)
+                if attached:
                     outcome.filled.append(label or "Resume")
                     outcome.resume_attached = True
                 else:

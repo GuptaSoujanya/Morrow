@@ -15,6 +15,8 @@ import os
 import sys
 import tempfile
 
+from types import SimpleNamespace
+
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -88,7 +90,8 @@ def fake_naukri(monkeypatch, tmp_path):
             return True
 
     monkeypatch.setattr(llm, "build_client", lambda settings: _Client())
-    monkeypatch.setattr(browser, "create_driver", lambda settings: object())
+    # An open browser: the loop asks it for its windows before each job.
+    monkeypatch.setattr(browser, "create_driver", lambda settings: SimpleNamespace(window_handles=["main"]))
     monkeypatch.setattr(
         auth,
         "ensure_logged_in",

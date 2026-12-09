@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest      # Linux x64
+          - ubuntu-24.04-arm   # Linux ARM64
+          - macos-latest       # macOS ARM64 (Apple silicon)
+          - macos-15-intel     # macOS Intel x64
+          - windows-latest     # Windows x64
+          - windows-11-arm     # Windows ARM64
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.MORROW_BUMP_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install pytest
+
+      - name: Run tests
+        run: python -m pytest tests -q
