@@ -4,6 +4,9 @@ import os
 import re
 import sys
 from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
 from urllib.parse import urlparse
 
 import pytest
@@ -16,6 +19,7 @@ from sites_bot import external as ext
 from sites_bot import platforms as pf
 from common.ledger import Ledger
 from common.models import ApplyStatus, JobPosting, Profile, RunSummary, ScoredJob, Settings
+from common.run import EXIT_LOGIN, EXIT_OK
 
 HIRIST = pf.BOARDS["hirist"]
 INSTAHYRE = pf.BOARDS["instahyre"]
@@ -541,11 +545,203 @@ def test_a_run_started_by_hand_opens_each_board_in_its_own_browser_profile(tmp_p
     assert opened == [str((tmp_path / "browser" / "lanes" / name).resolve()) for name in ("hirist", "instahyre")]
 
 
+@pytest.fixture
+def offline_board_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Settings:
+    from common import browser, config, llm, profile, report, resume, run
+
+    settings = _settings(tmp_path, db_path=str(tmp_path / "boards.db"), browser_profile_dir="", min_score=50)
+    monkeypatch.setattr(config, "load_settings", lambda *args: settings)
+    monkeypatch.setattr(profile, "load_profile", lambda settings: Profile(full_name="Jane"))
+    monkeypatch.setattr(run, "keep_log", lambda *args: None)
+    monkeypatch.setattr(llm, "build_client", lambda settings: None)
+    monkeypatch.setattr(resume, "build_base_pdf", lambda settings: None)
+    monkeypatch.setattr(report, "update_quietly", lambda settings: None)
+    monkeypatch.setattr(_Driver, "quit", lambda self: None, raising=False)
+    monkeypatch.setattr(browser, "create_driver", lambda settings: _Driver())
+    monkeypatch.setattr(pf, "safe_get", lambda *args: True)
+    monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
+    monkeypatch.setattr(pf, "signed_out", lambda *args: False)
+    monkeypatch.setattr(pf, "apply_to", lambda *args: pytest.fail("unexpected application attempt"))
+    return settings
+
+
+def test_board_cli_reports_confirmed_sign_out_and_finishes_other_boards(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pf, "signed_out", lambda driver, board: board is INSTAHYRE)
+
+    def collect_empty(driver: _Driver, board: pf.Board, *args: str | int | list[str]) -> list[JobPosting]:
+        assert board is HIRIST, "collected while signed out"
+        return []
+
+    monkeypatch.setattr(pf, "collect", collect_empty)
+    code = pf.main(["--ignore-window", "--site", "instahyre", "--site", "hirist"])
+
+    with Ledger(offline_board_cli.db_path) as ledger:
+        runs = ledger.runs_between("0000", "9999")
+    assert [(row["summary"]["board"], row["collected"], row["attempted"]) for row in runs] == [
+        ("instahyre", 0, 0), ("hirist", 0, 0),
+    ]
+    assert all(row["finished_at"] for row in runs)
+    assert code == EXIT_LOGIN
+
+
+def test_board_cli_reports_expired_session_and_keeps_confirmed_counts(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hirist_bot.cli import main
+    from naukri_bot import ranking
+
+    jobs = [_job(str(n)) for n in (1, 2, 3)]
+    monkeypatch.setattr(pf, "collect", lambda *args: jobs)
+    monkeypatch.setattr(ranking, "rank", lambda profile, found, *args, **kwargs: [
+        ScoredJob(job=job, score=80.0 - i, reasons=[]) for i, job in enumerate(found)])
+    monkeypatch.setattr("naukri_bot.cli._pause_between_applications", lambda settings: None)
+    statuses = {jobs[0].job_id: ApplyStatus.APPLIED_PLATFORM, jobs[1].job_id: ApplyStatus.SESSION_EXPIRED}
+    monkeypatch.setattr(pf, "apply_to", lambda driver, board, job, *args: pf._result(job, statuses[job.job_id], ""))
+
+    code = main(["--ignore-window", "--limit", "3"])
+
+    with Ledger(offline_board_cli.db_path) as ledger:
+        record, = ledger.runs_between("0000", "9999")
+        assert ledger.has_applied(jobs[0].job_id)
+    assert record["finished_at"]
+    assert (record["collected"], record["attempted"], record["applied"], record["summary"]["errors"]) == (3, 2, 1, 1)
+    assert code == EXIT_LOGIN
+
+
+def test_board_cli_returns_ok_when_empty_search_completes(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hirist_bot.cli import main
+
+    monkeypatch.setattr(pf, "collect", lambda *args: [])
+    assert main(["--ignore-window"]) == EXIT_OK
+
+
+def test_model_limit_pauses_only_the_affected_pipeline_lane(offline_board_cli, tmp_path, monkeypatch):
+    from common import llm
+    from common.memory import Memory
+    from pipeline import run
+
+    seen = []
+    def update(driver, board, *args, **kwargs):
+        seen.append(board.name)
+        assert not llm.browser_quota()
+        if seen == ["hirist"]:
+            llm.note_out_of_quota("You've hit your session limit · resets 3pm", browser=True)
+            return False
+        return True
+
+    monkeypatch.setattr(pf, "update_profile", update)
+    monkeypatch.setattr(run, "sync_applied", lambda *args: None)
+    args = run.parse_args(["--bots", "1"])
+    day = date(2026, 1, 2)
+    stages = [run.Stage("profile:hirist", lambda: pf.main(["--profile-only"], only=HIRIST)),
+              run.Stage("apply:hirist", lambda: seen.append("apply") or 0),
+              run.Stage("profile:instahyre", lambda: pf.main(["--profile-only"], only=INSTAHYRE))]
+    assert run.run_day(args, stages, Memory(tmp_path, day)) == EXIT_OK
+    checkpoint = Memory(tmp_path, day)
+    assert checkpoint.stage("profile:hirist")["status"] == "pending"
+    assert "out of quota" in checkpoint.stage("profile:hirist")["detail"]
+    assert checkpoint.left() == ["profile:hirist", "apply:hirist"]
+    assert seen == ["hirist", "instahyre"]
+    assert run.run_day(run.parse_args(["continue", "--bots", "1"]), stages, checkpoint) == EXIT_OK
+    assert seen == ["hirist", "instahyre", "hirist", "apply"]
+
+
+def test_first_browser_quota_stops_board_job_loop(offline_board_cli, monkeypatch):
+    from common import llm
+    from common.run import EXIT_QUOTA
+    from naukri_bot import ranking
+
+    jobs = [_job(str(n)) for n in range(3)]
+    monkeypatch.setattr(pf, "collect", lambda *args: jobs)
+    monkeypatch.setattr(ranking, "rank", lambda *args, **kw: [ScoredJob(job=j, score=85, reasons=[]) for j in jobs])
+    visited = []
+    def apply(driver, board, job, *args):
+        visited.append(job.job_id)
+        llm.note_out_of_quota("You've hit your session limit", browser=True)
+        return pf._result(job, ApplyStatus.EXTERNAL_MANUAL, "Check the application before retrying")
+
+    monkeypatch.setattr(pf, "apply_to", apply)
+    assert pf.main(["--ignore-window"], only=HIRIST) == EXIT_QUOTA
+    assert len(visited) == 1
+    with Ledger(offline_board_cli.db_path) as ledger:
+        record, = ledger.runs_between("0000", "9999")
+    assert record["attempted"] == 1 and record["summary"]["errors"] == 0
+
+
+@pytest.mark.parametrize("limit_flag,saved_limit,saved_dry_run,target,followups,attempted,applied", [
+    (None, None, False, None, [10], 3, 2),
+    (" ", 1, False, 1, [1], 2, 1),
+    ("15", 1, False, 15, [10], 3, 2),
+    ("0", None, False, 0, [], 0, 0),
+    (None, None, True, None, [], 3, 0),
+])
+def test_board_cli_uses_its_own_budget_and_leaves_held_jobs_alone(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch, limit_flag: Optional[str],
+    saved_limit: Optional[int], saved_dry_run: bool, target: Optional[int], followups: list[int],
+    attempted: int, applied: int,
+) -> None:
+    from common import report
+    from cutshort_bot import questionnaires
+    from naukri_bot import ranking
+
+    settings = offline_board_cli
+    settings.platform_limit = saved_limit
+    settings.dry_run = saved_dry_run
+    settings.max_candidates = 17
+    board = pf.BOARDS["cutshort"]
+    jobs = [replace(_job(str(n)), job_id="cutshort:%d" % n) for n in range(5)]
+    held, manual, first, second, low = jobs
+    pending: list[int] = []
+    visited: list[str] = []
+
+    def collect(driver: _Driver, board: pf.Board, keywords: list[str], limit: int, *unused: object) -> list[JobPosting]:
+        assert limit == 17
+        return jobs
+
+    def apply(driver: _Driver, board: pf.Board, job: JobPosting, profile: Profile, engine: object,
+              settings: Settings, resume: Optional[Path], dry_run: bool) -> pf.ApplyResult:
+        visited.append(job.job_id)
+        assert dry_run == saved_dry_run
+        if dry_run:
+            return pf._result(job, pf.DRY_RUN, "previewed")
+        status = ApplyStatus.EXTERNAL_MANUAL if job is manual else ApplyStatus.APPLIED_PLATFORM
+        return pf._result(job, status, "offline result")
+
+    monkeypatch.setattr(pf, "collect", collect)
+    monkeypatch.setattr(pf, "apply_to", apply)
+    monkeypatch.setattr(ranking, "rank", lambda profile, found, *args, **kwargs: [
+        ScoredJob(job=job, score=40 if job is low else 90 - i) for i, job in enumerate(found)])
+    monkeypatch.setattr(questionnaires, "finish_pending", lambda *args, limit: pending.append(limit))
+    monkeypatch.setattr("naukri_bot.cli._pause_between_applications", lambda settings: None)
+    if saved_dry_run:
+        monkeypatch.setattr(report, "update_quietly", lambda settings: pytest.fail("reported a dry run as live"))
+
+    with Ledger(settings.db_path) as ledger:
+        ledger.record_attempt(pf._result(held, ApplyStatus.ERROR, "Submit was clicked but not confirmed"))
+        argv = ["--ignore-window"] if limit_flag is None else ["--ignore-window", "--limit", limit_flag]
+        assert pf.main(argv, only=board) == EXIT_OK
+        record, = ledger.runs_between("0000", "9999")
+        assert ledger.quota_used() == 0
+
+    assert pending == followups
+    assert visited == [job.job_id for job in (manual, first, second)[:attempted]]
+    assert record["summary"]["target"] == target
+    assert record["summary"]["dry_run"] == saved_dry_run
+    assert (record["attempted"], record["applied"]) == (attempted, applied)
+
+
 def test_one_board_bot_has_no_site_flag():
     args = pf.parse_args(["--limit", "3"], only=pf.BOARDS["hirist"])
     assert args.limit == 3 and not hasattr(args, "site")
     with pytest.raises(SystemExit):
         pf.parse_args(["--site", "instahyre"], only=pf.BOARDS["hirist"])
+    with pytest.raises(SystemExit) as exc:
+        pf.parse_args(["--limit", "-1"], only=HIRIST)
+    assert exc.value.code == 2
 
 
 def test_the_hirist_profile_lives_at_myprofile():
@@ -975,3 +1171,129 @@ def test_a_board_form_is_read_once_it_has_finished_drawing(monkeypatch):
     assert sent is False and filled == ["Years of experience in NODE.JS?"]
     assert missing == ["the 'Next' button stays disabled until every question is answered; "
                        "still blank: Are you currently living in Gurgaon/Gurugram?"]
+
+
+class _Clock:
+    """Stands in for the time module: sleeping moves the clock, nothing really waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.mark.parametrize("evidence,expected", [
+    ("receipt", ApplyStatus.APPLIED_PLATFORM),
+    ("direct-thread", ApplyStatus.APPLIED_PLATFORM),
+    ("form-receipt", ApplyStatus.APPLIED_PLATFORM),
+    ("form-unconfirmed", ApplyStatus.ERROR),
+    ("link-not-ready", ApplyStatus.ERROR),
+    ("card-only", ApplyStatus.ERROR),
+    ("no-landing", ApplyStatus.ERROR),
+    ("wrong-thread", ApplyStatus.ERROR),
+    ("wrong-company", ApplyStatus.ERROR),
+    ("wrong-role", ApplyStatus.ERROR),
+    ("same-title-other-posting", ApplyStatus.ERROR),
+    ("questionnaire", ApplyStatus.ERROR),
+    ("negative-receipt", ApplyStatus.ERROR),
+    ("dry-run", pf.DRY_RUN),
+])
+def test_cutshort_waits_for_its_job_thread_and_requires_a_matching_submission_receipt(
+        tmp_path, monkeypatch, evidence, expected):
+    from cutshort_bot import questionnaires as q
+
+    board = pf.BOARDS["cutshort"]
+    job = JobPosting("cutshort:12345678", "https://cutshort.io/job/Virtana-UI-Engineer-12345678",
+                     title="Software Engineer- UI", company="Virtana")
+    view = "https://cutshort.io/profile/all-jobs?jobid=6adcb18b69c2ccfd11e7159a"
+    alias = "https://cutshort.io/profile/conversations/candidate?i=all&stage=awaiting&thread=" + "a" * 24
+    thread = q.PENDING_URL + "&thread=" + "a" * 24
+    clock = _Clock()
+    opened, clicked = [], []
+    form = evidence.startswith("form-")
+
+    class Page(_Driver):
+        current_url = "about:blank"
+        title = ""
+
+        def execute_script(self, script):
+            if script == pf._MARKERS_SCRIPT:
+                return ["Applied"] if not form and len(clicked) == 2 and evidence != "no-landing" else []
+            if script == q._CONVERSATION_SCRIPT:
+                shows_after = 60 if evidence == "link-not-ready" else 16
+                return [alias] if len(clicked) == (3 if form else 2) and clock.now >= shows_after and evidence not in {
+                    "card-only", "no-landing"} else []
+            if script == q._CONTEXT_SCRIPT:
+                assert self.current_url.startswith(q.PENDING_URL) and opened[-1] in (alias, thread)
+                return {"titles": ["Other role" if evidence == "wrong-role" else job.title],
+                        "companies": ["Other employer" if evidence == "wrong-company" else job.company],
+                        "jobs": [job.url.replace("12345678", "87654321")
+                                 if evidence == "same-title-other-posting" else job.url]}
+            if script == q._APPLICATION_PROOF_SCRIPT:
+                if evidence == "form-unconfirmed":
+                    return []
+                return [{"questionnaire": "Questionnaire answers submitted",
+                         "negative-receipt": "Your application was not submitted"}.get(
+                             evidence, "Your application was submitted")]
+            pytest.fail("Verification must not fall back to generic page text")
+
+    def get(driver, url):
+        opened.append(url)
+        driver.current_url = (thread.replace("a" * 24, "b" * 24) if evidence == "wrong-thread" else thread
+                              ) if url == alias else url
+        return True
+
+    def controls(driver, pattern):
+        if driver.current_url == job.url and pattern == board.apply:
+            return ["Apply to this job"]
+        if driver.current_url == view and pattern == board.second_apply:
+            return ["Apply now"]
+        return []
+
+    def click(driver, control):
+        clicked.append(control)
+        if control == "Apply to this job":
+            driver.current_url = view
+        elif evidence == "direct-thread":
+            driver.current_url = thread
+
+    monkeypatch.setattr(pf, "time", clock)
+    monkeypatch.setattr(q, "time", clock)
+    monkeypatch.setattr(pf, "safe_get", get)
+    monkeypatch.setattr(q, "safe_get", get)
+    monkeypatch.setattr(pf, "_controls", controls)
+    monkeypatch.setattr(pf, "_field_labels", lambda d: {"Phone"} if form and clicked[-1:] == ["Apply now"] else set())
+    if form:
+        monkeypatch.setattr(pf, "human_pause", lambda *a: None)
+        monkeypatch.setattr(ext, "long_answer_writer", lambda *a: None)
+        monkeypatch.setattr(ext, "settled_fields", lambda d: [])
+        monkeypatch.setattr(ext, "fill_form", lambda *a: SimpleNamespace(filled=["Phone"], missing=[], skipped=[]))
+        monkeypatch.setattr(ext, "challenge_shown", lambda d: False)
+        monkeypatch.setattr(ext, "find_next", lambda d: None)
+        monkeypatch.setattr(ext, "disabled_step", lambda d: "")
+        monkeypatch.setattr(ext, "find_submit", lambda d: "Submit")
+    monkeypatch.setattr(ext, "_page_text", lambda d: "Virtana Software Engineer- UI I am interested in this role")
+    monkeypatch.setattr(ext, "_control_text", lambda control: control)
+    monkeypatch.setattr(ext, "_click", click)
+    monkeypatch.setattr(browser_agent, "take_over", lambda *a: pytest.fail("must not retry an ambiguous submit"))
+
+    result = pf.apply_to(Page(), board, job, Profile(), None, _settings(tmp_path), None, evidence == "dry-run")
+
+    assert result.status == expected
+    if evidence == "dry-run":
+        assert not clicked and opened == [job.url]
+    else:
+        assert clicked == ["Apply to this job", "Apply now"] + (["Submit"] if form else [])
+        assert result.questions_answered == int(form)
+        if evidence == "direct-thread":
+            assert opened == [job.url, thread]
+        elif evidence in {"card-only", "link-not-ready", "no-landing"}:
+            assert opened == [job.url, view]
+        else:
+            assert opened == [job.url, view, alias] and clock.now >= 16
+        if expected == ApplyStatus.ERROR:
+            assert result.detail.startswith("Submit was clicked")

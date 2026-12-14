@@ -440,6 +440,8 @@ def _wait_after_click(driver: Any, board: Board, handles: List[str], timeout_s: 
     """What the Apply click led to: 'applied', 'site' (left the board), 'form', or '' (nothing seen)."""
     deadline = time.monotonic() + timeout_s
     home = _host(board.home)
+    if board.name == "cutshort":
+        from cutshort_bot.questionnaires import thread_id
     while time.monotonic() < deadline:
         new = [handle for handle in driver.window_handles if handle not in handles]
         if new:
@@ -447,6 +449,8 @@ def _wait_after_click(driver: Any, board: Board, handles: List[str], timeout_s: 
         url = ext._current_url(driver)
         if url and home not in _host(url) and "about:blank" not in url:
             return "site"
+        if board.name == "cutshort" and thread_id(url):
+            return "applied"
         if shows_applied(driver, board) or (board.applied_url and re.search(board.applied_url, url or "")):
             return "applied"
         if _field_labels(driver) - before:
@@ -510,6 +514,8 @@ def answer_form(
             return True, filled, []
         return False, filled, ["no Submit button on the form"]
     ext._click(driver, submit)
+    if board.name == "cutshort":
+        return True, filled, []
     refused = _submit_refused(driver, board)
     if refused:
         return False, filled, [refused]
@@ -554,6 +560,9 @@ def _verified(driver: Any, board: Board, job: JobPosting) -> bool:
     showed the Apply button while the application was already on record. The
     page is given VERIFY_WAIT_S to catch up, then reloaded once more.
     """
+    if board.name == "cutshort":
+        from cutshort_bot.questionnaires import verify_application
+        return verify_application(driver, job)
     for _ in range(2):
         if not safe_get(driver, job.url):
             return False
@@ -569,9 +578,8 @@ def _verified(driver: Any, board: Board, job: JobPosting) -> bool:
 
 _APPLICATIONS_PAGE = {
     "wellfound": "https://wellfound.com/jobs/applications",
-    # Cutshort opens a conversation thread for every application; the job card keeps showing Apply for a while.
-    "cutshort": "https://cutshort.io/profile/candidate-conversations?i=all",
 }
+LIST_WAIT_S = 30.0
 
 
 def _listed_as_application(driver: Any, board: Board, job: JobPosting) -> bool:
@@ -580,9 +588,13 @@ def _listed_as_application(driver: Any, board: Board, job: JobPosting) -> bool:
     title = " ".join((job.title or "").split()).casefold()
     if not page or len(title) < 8 or not safe_get(driver, page):
         return False
-    time.sleep(PAGE_WAIT_S)
-    text = " ".join(_page_text(driver).split()).casefold()
-    return title in text
+    deadline = time.monotonic() + LIST_WAIT_S
+    while True:
+        time.sleep(PAGE_WAIT_S)
+        if title in " ".join(_page_text(driver).split()).casefold():
+            return True
+        if time.monotonic() >= deadline:
+            return False
 
 
 def apply_to(
@@ -639,6 +651,7 @@ def apply_to(
         before = _field_labels(driver)
         ext._click(driver, button)
         checked = job
+        second = []
         if board.second_apply:
             second = _wait_for_controls(driver, board.second_apply, AFTER_CLICK_WAIT_S)
             checked = replace(job, url=ext._current_url(driver))
@@ -653,19 +666,21 @@ def apply_to(
         landed = _wait_after_click(driver, board, handles, AFTER_CLICK_WAIT_S, before)
         if landed == "site":
             return _company_site(driver, board, job, profile, engine, settings, resume_pdf)
-        if landed == "applied":
+        confirmation = ("a submission receipt in the matching conversation" if board.name == "cutshort"
+                        else "Applied after a reload")
+        if landed == "applied" or (board.name == "cutshort" and second and not landed):
             if _verified(driver, board, checked):
-                return _result(job, ApplyStatus.APPLIED_PLATFORM, "%s shows Applied after a reload" % board.label)
-            return _result(job, ApplyStatus.ERROR, "Submit was clicked (Apply) but %s did not show Applied after a reload" % board.label)
+                return _result(job, ApplyStatus.APPLIED_PLATFORM, f"{board.label} shows {confirmation}")
+            return _result(job, ApplyStatus.ERROR, f"Submit was clicked (Apply) but {board.label} did not show {confirmation}")
         filled, missing = [], ["the Apply click opened nothing the bot recognised"]  # type: List[str], List[str]
         if landed == "form":
             sent, filled, missing = answer_form(driver, board, job, profile, engine, settings, resume_pdf)
             if sent:
                 human_pause(2.0, 4.0)
                 if _verified(driver, board, checked):
-                    return _result(job, ApplyStatus.APPLIED_PLATFORM, "form sent; %s shows Applied after a reload" % board.label,
+                    return _result(job, ApplyStatus.APPLIED_PLATFORM, f"form sent; {board.label} shows {confirmation}",
                                    len(filled))
-                return _result(job, ApplyStatus.ERROR, "Submit was clicked but %s did not show Applied after a reload" % board.label,
+                return _result(job, ApplyStatus.ERROR, f"Submit was clicked but {board.label} did not show {confirmation}",
                                len(filled))
         stuck = ext.ExternalResult(
             status=ApplyStatus.EXTERNAL_MANUAL, url=ext._current_url(driver), ats=board.name,
@@ -673,11 +688,12 @@ def apply_to(
             resume=str(resume_pdf or ""))
         taken = browser_agent.take_over(driver, job, profile, settings, resume_pdf, False, stuck)
         if taken is not stuck and taken.status == ApplyStatus.APPLIED_EXTERNAL:
-            if urlparse(taken.url).hostname != urlparse(board.home).hostname:
+            if (_host(taken.url) != _host(board.home) if board.name == "cutshort"
+                    else urlparse(taken.url).hostname != urlparse(board.home).hostname):
                 return taken.to_apply_result(job)
             if _verified(driver, board, checked):
-                return _result(job, ApplyStatus.APPLIED_PLATFORM, "the browser agent applied; %s shows Applied" % board.label)
-            return _result(job, ApplyStatus.ERROR, "Submit was clicked by the browser agent but %s did not show Applied" % board.label)
+                return _result(job, ApplyStatus.APPLIED_PLATFORM, f"the browser agent applied; {board.label} shows {confirmation}")
+            return _result(job, ApplyStatus.ERROR, f"Submit was clicked by the browser agent but {board.label} did not show {confirmation}")
         if taken.status == ApplyStatus.ERROR:
             return _result(job, ApplyStatus.ERROR, taken.detail)
         ext.record_company_site(settings, job, taken)
@@ -763,7 +779,7 @@ def _resume_for(settings: Settings, client: Any, job: JobPosting, resume_pdf: Op
 
 def run_board(
     driver: Any, board: Board, settings: Settings, profile: Profile, ledger: Any, engine: Any, client: Any,
-    limit: int, dry_run: bool, resume_pdf: Optional[Path],
+    limit: Optional[int], dry_run: bool, resume_pdf: Optional[Path],
     restart: Optional[Callable[[], Optional[Any]]] = None,
 ) -> RunSummary:
     """Collect, rank and apply on one board; `restart` opens a new browser when the old one closed."""
@@ -772,26 +788,34 @@ def run_board(
     from naukri_bot import ranking
     from naukri_bot.cli import _pause_between_applications, _summary_record, derive_keywords
 
+    dry_run = dry_run or settings.dry_run
+    run_settings = replace(settings, target_applications=limit, dry_run=dry_run)
     summary = RunSummary()
     run_id = ledger.start_run()
     try:
+        if limit is not None and limit <= 0:
+            logger.info("%s: application budget %d; skipping applications and pending follow-ups", board.label, limit)
+            return summary
         if not safe_get(driver, board.home):
             logger.error("%s: could not open %s", board.label, board.home)
             return summary
         time.sleep(PAGE_WAIT_S)
         if still_signed_out(driver, board, board.home):
             logger.error("%s is signed out in the bot's browser. %s.", board.label, sign_in_hint(settings, board))
+            summary.login_required = True
             return summary
         if board.name in _QUESTIONNAIRES and not dry_run:
             finish_pending = importlib.import_module(_QUESTIONNAIRES[board.name]).finish_pending
             try:
-                finish_pending(driver, profile, settings, limit=min(limit, 10))
+                finish_pending(driver, profile, settings, limit=10 if limit is None else min(limit, 10))
             except BROWSER_GONE:
                 raise  # Keep the normal browser-recovery path.
             except Exception:
                 # A corrupt journal, output error or malformed follow-up must not
                 # prevent independent new applications. Existing claims stay held.
                 logger.exception('%s questionnaire pass stopped; continuing with new applications', board.label)
+            if llm.browser_quota():
+                return summary
         jobs = collect(driver, board, derive_keywords(profile, settings), settings.max_candidates,
                        settings.pages_per_keyword, profile.preferred_locations)
         summary.collected = len(jobs)
@@ -810,19 +834,19 @@ def run_board(
                 summary.below_score += 1
         if not _llm_ranking_covered(ranked, settings, client, dry_run, board):
             return summary
-        selected = ranking.select_for_application(ranked, replace(settings, target_applications=limit),
-                                                  ledger.has_applied, source=board.label)
+        selected = ranking.select_for_application(ranked, run_settings, ledger.has_applied, source=board.label)
         facts = answers_module.facts_fingerprint(profile, settings)
         held = ledger.waiting_on_you(facts) | ledger.sent_unconfirmed()
         summary.held_back = sum(1 for scored in selected if scored.job.job_id in held)
         selected = [scored for scored in selected if scored.job.job_id not in held]
         summary.eligible = len(selected)
-        logger.info("%s: %d collected, %d ranked, %d eligible, target %d", board.label, summary.collected,
-                    summary.ranked, summary.eligible, limit)
+        target = str(limit) if limit is not None else "all eligible jobs"
+        logger.info("%s: %d collected, %d ranked, %d eligible, target: %s", board.label, summary.collected,
+                    summary.ranked, summary.eligible, target)
         sent = unconfirmed = blank = 0
         per_company = ledger.open_per_company()
         for scored in selected:
-            if sent >= limit:
+            if limit is not None and sent >= limit:
                 break
             job = scored.job
             company_key = ledger_module.company_key(job.company)
@@ -837,8 +861,9 @@ def run_board(
                 if driver is None:
                     logger.error("The browser closed and could not be reopened; stopping %s.", board.label)
                     break
-            logger.info("[%s %d of %d applied] %s @ %s (%.0f)", board.label, sent, limit, job.title,
-                        job.company or "-", scored.score)
+            progress = "%d" % sent if limit is None else "%d of %d" % (sent, limit)
+            logger.info("[%s %s %s] %s @ %s (%.0f)", board.label, progress, "previewed" if dry_run else "applied",
+                        job.title, job.company or "-", scored.score)
             try:
                 result = apply_to(driver, board, job, profile, engine, settings,
                                   _resume_for(settings, client, job, resume_pdf, dry_run), dry_run)
@@ -874,6 +899,7 @@ def run_board(
                 _pause_between_applications(settings)
             if result.status == ApplyStatus.SESSION_EXPIRED:
                 logger.error("%s signed out mid-run; stopping.", board.label)
+                summary.login_required = True
                 break
             if llm.out_of_quota():
                 logger.error("%s: the model is out of quota (%s); pausing this lane instead of trying every job.",
@@ -886,7 +912,7 @@ def run_board(
                                  "the bot does not apply blind. Check them on %s.", board.label, unconfirmed, board.home)
                     break
     finally:
-        record = _summary_record(summary, settings)
+        record = _summary_record(summary, run_settings)
         record["board"] = board.name
         ledger.finish_run(run_id, record)
     return summary
@@ -1065,7 +1091,8 @@ def parse_args(argv: Optional[List[str]] = None, only: Optional[Board] = None) -
     if not only:
         parser.add_argument("--site", action="append", choices=sorted(BOARDS) + ["all"],
                             help="board to work on; repeat for several (default: PLATFORMS in .env)")
-    parser.add_argument("--limit", type=int, help="applications per board this run (default: PLATFORM_LIMIT)")
+    parser.add_argument("--limit", type=lambda value: int(value) if value.strip() else None, metavar="N",
+                        help="applications per board this run (blank or omitted: PLATFORM_LIMIT)")
     parser.add_argument("--dry-run", action="store_true", help="collect, rank and open each job, click nothing")
     parser.add_argument("--ignore-window", action="store_true", help="apply now even outside RUN_WINDOW / RUN_DAYS (default 10:00-18:00 IST, weekdays)")
     parser.add_argument("--update-profile", action="store_true",
@@ -1076,7 +1103,10 @@ def parse_args(argv: Optional[List[str]] = None, only: Optional[Board] = None) -
                         help="when the board shows no session, sign in or create the account and profile first")
     parser.add_argument("--env", metavar="PATH", help="path to a .env file")
     parser.add_argument("-v", "--verbose", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
+    return args
 
 
 def chosen_boards(names: Optional[List[str]], settings: Settings) -> List[Board]:
@@ -1091,7 +1121,7 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     from common import browser, browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common import resume as resume_module
     from common.answers import AnswerEngine
-    from common.run import (EXIT_CONFIG, EXIT_FAILED, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log,
+    from common.run import (EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log,
                             outside_run_window)
 
     args = parse_args(argv, only)
@@ -1102,7 +1132,8 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     except Exception as exc:
         logger.error("Could not load settings or profile: %s", exc)
         return EXIT_CONFIG
-    if not args.ignore_window and not settings.dry_run and not args.profile_only:
+    dry_run = args.dry_run or settings.dry_run
+    if not args.ignore_window and not dry_run and not args.profile_only:
         closed = outside_run_window(settings)
         if closed:
             logger.info("Not applying now: %s. Pass --ignore-window to run anyway.", closed)
@@ -1154,13 +1185,15 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
 
             try:
                 if args.update_profile or args.profile_only or args.create_profile:
-                    if not update_profile(drivers[-1], board, board_settings, profile, resume_pdf, args.dry_run,
+                    if not update_profile(drivers[-1], board, board_settings, profile, resume_pdf, dry_run,
                                           create=args.create_profile):
+                        if llm.browser_quota():
+                            return EXIT_QUOTA
                         profiles_failed.append(board.label)
                 if args.profile_only:
                     continue
                 summary = attempt_board(board, lambda: run_board(drivers[-1], board, board_settings, profile, ledger,
-                                                                 engine, client, limit, args.dry_run, resume_pdf,
+                                                                 engine, client, limit, dry_run, resume_pdf,
                                                                  restart), restart)
                 if summary is None:
                     boards_failed.append(board.label)
@@ -1177,8 +1210,10 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
         logger.info("%s: applied %d, tried %d, for you %d, errors %d (collected %d, eligible %d)", label,
                     summary.applied, summary.attempted, summary.external_manual, summary.errors,
                     summary.collected, summary.eligible)
-    if not args.dry_run and not args.profile_only:
+    if not dry_run and not args.profile_only:
         report.update_quietly(settings)
+    if any(summary.login_required for summary in totals.values()):
+        return EXIT_LOGIN
     if profiles_failed:
         logger.error("Profile updates incomplete or unverified: %s", ", ".join(profiles_failed))
         return EXIT_FAILED

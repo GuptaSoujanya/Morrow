@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from common import paths
+from common.llm import browser_quota
 from common.models import ApplyResult, ApplyStatus, JobPosting, Settings
 from sites_bot import startup_jobs
 from sites_bot.startup_jobs import StartupPost
@@ -90,13 +91,17 @@ def _record_draft(ledger: Any, job: JobPosting, address: str, profile: Any, sett
         title=job.title, company=job.company, facts=facts_fingerprint(profile, settings))
 
 
-def choose(settings: Settings, profile: Any, ledger: Any, client: Any, limit: int,
+def choose(settings: Settings, profile: Any, ledger: Any, client: Any, limit: Optional[int],
            fetch: Any = startup_jobs.fetch_json) -> List[Tuple[StartupPost, float]]:
     """The posts worth applying to today, best first, with their scores."""
     from common import answers as answers_module, guardrails
     from naukri_bot import ranking
     from sites_bot.application_brain import blocked
 
+    if limit is not None and limit <= 0:
+        choose.last = {"collected": 0, "ranked": 0, "eligible": 0, "own_company": 0}
+        logger.info("Startup jobs: application budget %d; skipping applications", limit)
+        return []
     posts = {post.job.job_id: post for post in startup_jobs.collect(profile, fetch)}
     jobs = [post.job for post in posts.values()]
     for job in jobs:
@@ -112,7 +117,8 @@ def choose(settings: Settings, profile: Any, ledger: Any, client: Any, limit: in
         ledger.record_seen(scored.job, scored.score, scored.gaps)
     selected = ranking.select_for_application(ranked, replace(settings, target_applications=limit),
                                               ledger.has_applied, source="Startup jobs")
-    chosen = [(posts[s.job.job_id], s.score) for s in selected[:limit]]
+    shortlist = selected if limit is None else selected[:limit]
+    chosen = [(posts[s.job.job_id], s.score) for s in shortlist]
     logger.info("Startup jobs: %d found, %d ranked, %d chosen", len(posts), len(ranked), len(chosen))
     choose.last = {"collected": len(posts), "ranked": len(ranked), "eligible": len(chosen),
                    "own_company": own_company}
@@ -226,9 +232,10 @@ def draft_emails(settings: Settings, profile: Any, client: Any, posts: List[Star
     return cold_email.draft_all(settings, profile, client, leads, len(leads), dry_run, driver=driver)
 
 
-def run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any, limit: int, dry_run: bool,
+def run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any, limit: Optional[int], dry_run: bool,
         no_tailor: bool = False, open_browser: Any = None, fetch: Any = startup_jobs.fetch_json,
         check_replies: bool = False) -> Dict[str, int]:
+    dry_run = dry_run or settings.dry_run
     # The dashboard reads the bot's history from runs: board "startups" is this bot's card.
     start_run = getattr(ledger, "start_run", None)
     run_id = start_run() if callable(start_run) else None
@@ -269,7 +276,7 @@ def _replies(settings: Settings, profile: Any, client: Any, ledger: Any, dry_run
     return found.get("drafted", 0)
 
 
-def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any, limit: int, dry_run: bool,
+def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any, limit: Optional[int], dry_run: bool,
          no_tailor: bool, open_browser: Any, fetch: Any, check_replies: bool = False) -> Dict[str, int]:
     chosen = choose(settings, profile, ledger, client, limit, fetch)
     by_email = [post for post, _ in chosen if post.hiring_email]
@@ -288,6 +295,8 @@ def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any
     try:
         counts["emails drafted"] = draft_emails(settings, profile, client, by_email, dry_run, driver).get("drafted", 0)
         for number, (post, score) in enumerate(on_site, 1):
+            if browser_quota():
+                break
             logger.info("[startup %d of %d] %s @ %s (%.0f): %s", number, len(on_site), post.job.title,
                         post.job.company, score, post.apply_url)
             key = company_key(post.job.company)
@@ -311,7 +320,7 @@ def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any
                 counts["applied" if status == ApplyStatus.APPLIED_EXTERNAL else "need you"] += 1
             if status == ApplyStatus.APPLIED_EXTERNAL and key:
                 per_company[key] = per_company.get(key, 0) + 1
-        if check_replies:
+        if check_replies and not browser_quota():
             counts["replies drafted"] = _replies(settings, profile, client, ledger, dry_run, driver)
     finally:
         try:
@@ -325,7 +334,8 @@ def _run(settings: Settings, profile: Any, ledger: Any, client: Any, engine: Any
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python3 -m startup_bot", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--limit", type=int, help="how many startup jobs to apply to (default PLATFORM_LIMIT)")
+    parser.add_argument("--limit", type=lambda value: int(value) if value.strip() else None, metavar="N",
+                        help="how many startup jobs to apply to (blank or omitted: PLATFORM_LIMIT)")
     parser.add_argument("--dry-run", action="store_true", help="fill forms and write drafts to the log, submit nothing")
     parser.add_argument("--ignore-window", action="store_true", help="apply now even outside RUN_WINDOW / RUN_DAYS (default 10:00-18:00 IST, weekdays)")
     parser.add_argument("--no-tailor", action="store_true", help="attach the base resume instead of a tailored one")
@@ -334,13 +344,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="skip reading employers' replies in the browser's Gmail")
     parser.add_argument("--env", metavar="PATH", help="path to a .env file")
     parser.add_argument("-v", "--verbose", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     from common import browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common.answers import AnswerEngine
-    from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, configure_logging, keep_log, outside_run_window
+    from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log, outside_run_window
 
     args = parse_args(argv)
     configure_logging(args.verbose)
@@ -353,7 +366,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:
         logger.error("Could not load settings or profile: %s", exc)
         return EXIT_CONFIG
-    if not args.ignore_window and not settings.dry_run:
+    dry_run = args.dry_run or settings.dry_run
+    if not args.ignore_window and not dry_run:
         closed = outside_run_window(settings)
         if closed:
             logger.info("Not applying now: %s. Pass --ignore-window to run anyway.", closed)
@@ -365,16 +379,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     engine = AnswerEngine(ledger, client, profile, settings)
     try:
         run(settings, profile, ledger, client, engine,
-            args.limit if args.limit is not None else settings.platform_limit, args.dry_run, args.no_tailor,
+            args.limit if args.limit is not None else settings.platform_limit, dry_run, args.no_tailor,
             check_replies=not args.no_replies)
     except Exception as exc:  # noqa: BROAD_EXCEPT_OK - CLI boundary
         logger.exception("Startup bot failed: %s", exc)
         return EXIT_FAILED
     finally:
         ledger.close()
-    if not args.dry_run:
+    if not dry_run:
         report.update_quietly(settings)
-    return EXIT_OK
+    return EXIT_QUOTA if browser_quota() else EXIT_OK
 
 
 if __name__ == "__main__":

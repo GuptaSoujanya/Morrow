@@ -8,6 +8,8 @@ you in startup_jobs.md.
 
 import os
 import sys
+from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -62,7 +64,6 @@ def _setup(monkeypatch, tmp_path, posts, status=ApplyStatus.APPLIED_EXTERNAL):
     monkeypatch.setattr(sj, "collect", lambda profile, fetch: posts)
     monkeypatch.setattr(ranking, "drop_stale_candidates", lambda jobs, s, **kw: (jobs, []))
     monkeypatch.setattr(ranking, "rank", lambda p, jobs, c, s, **kw: [ScoredJob(job=j, score=60) for j in jobs])
-    monkeypatch.setattr(ranking, "select_for_application", lambda ranked, s, applied, **kw: ranked)
     monkeypatch.setattr("sites_bot.application_brain.blocked", lambda s, job: "")
     monkeypatch.setattr("common.answers.facts_fingerprint", lambda p, s: "f")
     drafted = []
@@ -81,7 +82,7 @@ def _setup(monkeypatch, tmp_path, posts, status=ApplyStatus.APPLIED_EXTERNAL):
         def quit(self):
             pass
 
-    settings = Settings(data_dir=str(tmp_path))
+    settings = Settings(data_dir=str(tmp_path), min_score=50)
     return settings, drafted, visited, (lambda s: _Driver())
 
 
@@ -96,6 +97,59 @@ def test_links_are_applied_to_and_addresses_drafted(monkeypatch, tmp_path):
     assert counts["applied"] == 1 and counts["emails drafted"] == 1 and counts["no way to apply"] == 1
     assert len(ledger.attempts) == 1
     assert not (tmp_path / "company_sites.md").exists()
+
+
+@pytest.mark.parametrize("limit_flag,saved_limit,saved_dry_run,expected", [
+    (None, None, False, [1, 2]),
+    ("", 1, False, [1]),
+    ("2", 1, False, [1, 2]),
+    ("0", None, False, []),
+    (None, None, True, [1, 2]),
+])
+def test_startup_cli_applies_only_from_the_budgeted_shortlist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit_flag: Optional[str], saved_limit: Optional[int],
+    saved_dry_run: bool, expected: list[int],
+) -> None:
+    from common import browser, config, llm, profile, report, run
+    from common.ledger import Ledger
+    from common.models import ApplyResult, Profile
+
+    posts = [_post("hn:%d" % n, url="https://jobs.example/%d" % n) for n in (4, 1, 2)]
+    status = "dry_run" if saved_dry_run else ApplyStatus.APPLIED_EXTERNAL
+    settings, _, visited, open_browser = _setup(monkeypatch, tmp_path, posts, status=status)
+    settings.db_path = str(tmp_path / "startup.db")
+    settings.platform_limit = saved_limit
+    settings.dry_run = saved_dry_run
+    monkeypatch.setattr(config, "load_settings", lambda *args: settings)
+    monkeypatch.setattr(profile, "load_profile", lambda settings: Profile())
+    monkeypatch.setattr(llm, "build_client", lambda settings: None)
+    monkeypatch.setattr(run, "keep_log", lambda *args: None)
+    monkeypatch.setattr(browser, "create_driver", open_browser)
+    if saved_dry_run:
+        monkeypatch.setattr(report, "update_quietly", lambda settings: pytest.fail("reported a dry run as live"))
+    else:
+        monkeypatch.setattr(report, "update_quietly", lambda settings: None)
+
+    held = posts[0].job
+    with Ledger(settings.db_path) as ledger:
+        ledger.record_attempt(ApplyResult(job_id=held.job_id, url=held.url, status=ApplyStatus.EXTERNAL_MANUAL,
+                                         detail="needs you for: Notice"), facts="f")
+        argv = ["--no-replies", "--ignore-window"]
+        if limit_flag is not None:
+            argv.extend(["--limit", limit_flag])
+        assert cli.main(argv) == run.EXIT_OK
+        record, = ledger.runs_between("0000", "9999")
+        assert [n for n in (1, 2, 4) if ledger.has_applied("hn:%d" % n)] == ([] if saved_dry_run else expected)
+
+    assert visited == ["https://jobs.example/%d" % n for n in expected]
+    assert record["summary"]["eligible"] == len(expected)
+    assert record["summary"]["dry_run"] == saved_dry_run
+
+
+def test_startup_cli_rejects_a_negative_application_budget() -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["--limit", "-1"])
+    assert exc.value.code == 2
 
 
 def test_what_needs_you_goes_to_its_own_file_and_is_replaced_not_repeated(monkeypatch, tmp_path):
