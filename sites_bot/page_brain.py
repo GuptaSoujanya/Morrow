@@ -35,7 +35,7 @@ DEAD_PAGE = re.compile(
 )
 HUMAN_CHECK = re.compile(
     r"verify (that )?you are (a )?human|are you a robot|checking your browser"
-    r"|security check|unusual traffic|press (and|&) hold",
+    r"|security check|unusual traffic|press (and|&) hold|human verification",
     re.I,
 )
 
@@ -82,6 +82,10 @@ def dead_reason(page_text: str) -> str:
 
 def human_check(page_text: str) -> bool:
     return bool(HUMAN_CHECK.search(page_text or ""))
+
+
+def human_verification_stop(detail: str) -> bool:
+    return human_check(detail) or bool(re.search(r"captcha|a check only a person", detail, re.I))
 
 
 def save_screenshot(driver: Any, settings: Settings, label: str) -> Optional[Path]:

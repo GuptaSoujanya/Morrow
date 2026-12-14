@@ -158,13 +158,20 @@ def _hand_over(monkeypatch, tmp_path, run):
     return before, browser_agent.tasks_left(settings)
 
 
-def test_the_agent_stands_down_while_the_model_is_out(tmp_path):
+def test_the_agent_stands_down_only_for_browser_quota(tmp_path):
     from sites_bot import browser_agent
 
     browser_agent.reset()
-    assert browser_agent.should_take_over(_agent_settings(tmp_path), _stopped_short()) is True
+    settings = _agent_settings(tmp_path)
     llm.note_out_of_quota(SESSION_LIMIT)
-    assert browser_agent.should_take_over(_agent_settings(tmp_path), _stopped_short()) is False
+    assert browser_agent.should_take_over(settings, _stopped_short()) is True
+    llm.note_out_of_quota(SESSION_LIMIT, browser=True)
+    assert browser_agent.should_take_over(settings, _stopped_short()) is False
+    assert browser_agent.reserve_task(settings) is False
+
+    browser_agent.reset()
+    assert browser_agent.should_take_over(settings, _stopped_short()) is True
+    assert llm.out_of_quota() == SESSION_LIMIT
 
 
 def test_a_try_the_spent_window_wasted_is_given_back(monkeypatch, tmp_path):
@@ -175,7 +182,14 @@ def test_a_try_the_spent_window_wasted_is_given_back(monkeypatch, tmp_path):
         problem="claude stopped: api_error (%s)" % SESSION_LIMIT)
     before, after = _hand_over(monkeypatch, tmp_path, run)
     assert after == before
-    assert "session limit" in llm.out_of_quota()
+    assert llm.browser_quota()
+    assert not llm.out_of_quota()
+
+
+def test_browser_diagnostic_echoing_prompt_does_not_latch_quota() -> None:
+    output = 'Error: failed to process the posting "Design API rate limits for a billing service"'
+    assert not llm.note_out_of_quota(output, browser=True)
+    assert not llm.browser_quota()
 
 
 def test_a_try_the_agent_really_spent_is_counted(monkeypatch, tmp_path):

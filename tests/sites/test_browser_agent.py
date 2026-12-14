@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -52,6 +53,7 @@ class _Driver:
             else {"goog:chromeOptions": {"debuggerAddress": "localhost:9222"}}
         )
         self.switch_to = _Switch(self)
+        self.url = SITE
 
     @property
     def current_window_handle(self):
@@ -59,10 +61,24 @@ class _Driver:
 
     @property
     def current_url(self):
-        return SITE
+        return self.url
 
     def find_element(self, by, value):
         return _Body(self)
+
+    def find_elements(self, by, value):
+        return []
+
+    def execute_script(self, script: str) -> list[dict[str, str | bool | SimpleNamespace | list[str]]]:
+        if script == ext._MAILTO_SCRIPT:
+            return []
+        assert script == ext._FIELDS_SCRIPT
+        return [_field("Email", "email"), _field("First name", "text")]
+
+
+def _field(label: str, kind: str, autocomplete: str = "") -> dict[str, str | bool | SimpleNamespace | list[str]]:
+    return {"el": SimpleNamespace(), "kind": kind, "label": label, "name": "", "ident": "",
+            "scope": "page", "html_autocomplete": autocomplete, "options": [], "required": True}
 
 
 class _Claude:
@@ -510,6 +526,55 @@ def test_a_task_that_runs_too_long_is_stopped_with_its_mcp_server(claude, settin
     assert "ran past 600 seconds" in result.detail
 
 
+def test_timeout_discards_a_report_drained_after_stop(claude, settings, profile, job, monkeypatch):
+    from sites_bot import application_brain as brain
+
+    settings.browser_agent_timeout_s = 37
+    claude.hang = True
+    claude.report = {"status": "ready", "submission_attempted": False}
+    monkeypatch.setattr(agent, "_stop", lambda process: None)
+    result = agent.take_over(_Driver(), job, profile, settings, None, False, _stuck())
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "37 seconds" in result.detail
+    assert brain.blocked(settings, job) == "uncertain"
+    assert not ext.retryable({"site": SITE, "why": result.detail}, agent=True)
+
+
+@pytest.mark.parametrize("output,stderr", [
+    (json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                 "terminal_reason": "api_error", "result": "You've hit your limit · resets 3pm"}), ""),
+    (json.dumps({"type": "system", "subtype": "init"}), "You've hit your session limit · resets 3pm"),
+    (json.dumps({"type": "assistant", "error": "rate_limit"}), ""),
+    (json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}), ""),
+])
+def test_browser_cli_quota_keeps_attempt_for_review(claude, settings, profile, job, monkeypatch, output, stderr):
+    from common import llm
+    from sites_bot import application_brain as brain
+
+    def spent(process, timeout):
+        process.returncode = 1
+        return output, stderr
+
+    monkeypatch.setattr(claude, "communicate", spent)
+    result = agent.take_over(_Driver(), job, profile, settings, None, False, _stuck())
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert llm.browser_quota() and not agent.should_take_over(settings, _stuck())
+    assert brain.blocked(settings, job) == "uncertain"
+    llm.allow_quota_again()
+    agent.take_over(_Driver(), job, profile, settings, None, False, _stuck())
+    assert len(claude.calls) == 1
+
+
+def test_browser_page_text_cannot_pause_the_lane(claude, settings, monkeypatch, tmp_path):
+    from common import llm
+
+    page = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Usage limit reached"}]}}
+    error = {"type": "result", "is_error": True, "terminal_reason": "api_error", "result": "API Error: 502"}
+    monkeypatch.setattr(claude, "communicate", lambda self, timeout: (json.dumps(page) + "\n" + json.dumps(error), ""))
+    run = agent.run_agent(_Driver(), settings, "test", tmp_path)
+    assert "502" in run.problem and not llm.browser_quota()
+
+
 def test_without_a_devtools_address_claude_is_not_started(claude, settings, profile, job):
     result = agent.take_over(_Driver(capabilities={}), job, profile, settings, None, False, _stuck())
     assert claude.calls == []
@@ -541,7 +606,9 @@ def _company_site(monkeypatch, scripted):
     monkeypatch.setattr(ext, "return_to", lambda driver, handle, keep: None)
 
 
-def test_the_company_site_flow_hands_a_stuck_page_to_the_agent(claude, settings, profile, job, monkeypatch):
+@pytest.mark.parametrize("session_only", [False, True])
+def test_the_company_site_flow_hands_a_stuck_page_to_the_agent(claude, settings, profile, job, monkeypatch, session_only):
+    settings.session_only = session_only
     _company_site(monkeypatch, _stuck())
     claude.report = {"status": "submitted", "confirmation": THANKS}
     driver = _Driver({"naukri": "Naukri", "site": THANKS})
@@ -551,6 +618,82 @@ def test_the_company_site_flow_hands_a_stuck_page_to_the_agent(claude, settings,
     assert result.status == ApplyStatus.APPLIED_EXTERNAL
     assert len(claude.calls) == 1
     assert ext.pending_company_sites(settings) == []
+
+
+@pytest.mark.parametrize("page, status, detail", [
+    ("text", ApplyStatus.EXTERNAL_MANUAL, "human verification"),
+    ("widget", ApplyStatus.ERROR, "human verification"),
+    ("blank", ApplyStatus.ERROR, "could not assess"),
+    ("widget-read-failed", ApplyStatus.ERROR, "could not assess"),
+    ("otp-field", ApplyStatus.EXTERNAL_MANUAL, "human verification"),
+    ("sign-in-form", ApplyStatus.ERROR, "no usable saved session"),
+    ("fields-read-failed", ApplyStatus.ERROR, "could not assess"),
+    ("fields-malformed", ApplyStatus.ERROR, "could not assess"),
+    ("fields-missing", ApplyStatus.ERROR, "could not assess"),
+    ("tab-changed", ApplyStatus.ERROR, "could not assess"),
+    ("url-changed", ApplyStatus.ERROR, "could not assess"),
+])
+def test_company_site_unsafe_handoff_stops_before_the_agent(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, profile: Profile, job: JobPosting,
+    page: str, status: str, detail: str,
+) -> None:
+    from dataclasses import replace
+    from sites_bot import application_brain
+
+    _company_site(monkeypatch, replace(_stuck("ERR_ACCESS_DENIED"), status=status))
+    monkeypatch.setattr(agent, "_started", 0)
+    monkeypatch.setattr(agent, "finish_application", lambda *_: pytest.fail("unsafe fallback started"))
+    monkeypatch.setattr(agent, "run_agent", lambda *a, **kw: pytest.fail("unsafe agent started"))
+    monkeypatch.setattr(application_brain, "claim", lambda *_: pytest.fail("unsafe attempt claimed"))
+    settings.session_only = page == "sign-in-form"
+    text = {"text": "Verify that you are human", "blank": ""}.get(page, "Application form")
+    driver = _Driver({"other": text, "site": text})
+
+    def widgets(by: str, selector: str) -> list[SimpleNamespace]:
+        assert (by, selector) == (ext.By.CSS_SELECTOR, ext._CHALLENGE_CSS)
+        if page == "widget-read-failed":
+            raise ext.WebDriverException("challenge lookup failed")
+        return [SimpleNamespace(is_displayed=lambda: True)] if page == "widget" else []
+
+    monkeypatch.setattr(driver, "find_elements", widgets)
+
+    def fields(script: str) -> list[dict[str, str | bool | SimpleNamespace | list[str]]] | None:
+        assert script == ext._FIELDS_SCRIPT
+        if page == "fields-read-failed":
+            raise ext.WebDriverException("field discovery failed")
+        if page == "fields-malformed":
+            return [{"label": "Passcode"}]
+        if page == "fields-missing":
+            return None
+        if page == "tab-changed":
+            driver.current = "other"
+        if page == "url-changed":
+            driver.url = SITE + "/next"
+        if page == "otp-field":
+            return [_field("Passcode", "text", "one-time-code")]
+        if page == "sign-in-form":
+            return [_field("Email", "email"), _field("Password", "password")]
+        return []
+
+    monkeypatch.setattr(driver, "execute_script", fields)
+    result = ext.apply_on_company_site(driver, job, profile, None, settings)
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert detail in result.detail.casefold()
+    assert not agent.should_take_over(settings, result)
+    [entry] = ext.pending_company_sites(settings)
+    assert not ext.retryable(entry, agent=True)
+
+
+def test_takeover_without_a_driver_stays_manual(monkeypatch: pytest.MonkeyPatch, settings: Settings,
+                                              profile: Profile, job: JobPosting) -> None:
+    monkeypatch.setattr(agent, "_started", 0)
+    monkeypatch.setattr(agent, "finish_application", lambda *_: pytest.fail("unsafe fallback started"))
+
+    result = agent.take_over(None, job, profile, settings, None, False, _stuck("ERR_ACCESS_DENIED"))
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert not ext.retryable({"site": SITE, "why": result.detail}, agent=True)
 
 
 def test_with_the_agent_off_the_page_is_left_for_her(claude, settings, profile, job, monkeypatch):

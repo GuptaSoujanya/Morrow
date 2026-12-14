@@ -43,7 +43,15 @@ def _snippet(text: str, limit: int = 300) -> str:
 # so the first sighting is remembered and the rest of the run stops asking.
 _OUT_OF_QUOTA = re.compile(
     r"session limit|usage limit|limit reached|rate.?limit|out of (?:credit|quota)", re.I)
+# Browser diagnostics can contain an echoed prompt or page text. Match the
+# start of the diagnostic, not quota words embedded in arbitrary output.
+_BROWSER_QUOTA = re.compile(
+    r"^(?:claude stopped: api_error \()?\s*(?:error:\s*)?(?:claude\s+)?"
+    r"(?:you['’]ve hit your (?:(?:session|usage) )?limit\b"
+    r"|(?:session|usage) limit reached\b|rate[ _-]limit\b"
+    r"|out of (?:credits?|quota)\b|api error:\s*429\b)", re.I)
 _out_of_quota = ""
+_browser_quota = ""
 
 
 def out_of_quota() -> str:
@@ -51,9 +59,21 @@ def out_of_quota() -> str:
     return _out_of_quota
 
 
-def note_out_of_quota(text: str) -> bool:
-    """Record a model limit named in `text`; True when it is one (logged once)."""
-    global _out_of_quota
+def browser_quota() -> str:
+    """Why the browser's Claude agent is paused, independent of the text backend."""
+    return _browser_quota
+
+
+def note_out_of_quota(text: str, *, browser: bool = False) -> bool:
+    """Record a provider limit in the corresponding memo (logged once)."""
+    global _out_of_quota, _browser_quota
+    if browser:
+        if not text or not _BROWSER_QUOTA.match(text.lstrip()):
+            return False
+        if not _browser_quota:
+            _browser_quota = "Claude browser agent session or usage limit reached"
+            logger.warning("%s; pausing browser-agent work for this run.", _browser_quota)
+        return True
     if not text or not _OUT_OF_QUOTA.search(text):
         return bool(_out_of_quota)
     if not _out_of_quota:
@@ -65,10 +85,12 @@ def note_out_of_quota(text: str) -> bool:
     return True
 
 
-def allow_quota_again() -> None:
-    """Forget a recorded limit: a new run, or the window has reset."""
-    global _out_of_quota
-    _out_of_quota = ""
+def allow_quota_again(*, browser_only: bool = False) -> None:
+    """Forget both limits, or only the browser limit at a browser run boundary."""
+    global _out_of_quota, _browser_quota
+    _browser_quota = ""
+    if not browser_only:
+        _out_of_quota = ""
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:

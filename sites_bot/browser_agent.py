@@ -47,8 +47,6 @@ STOP_GRACE_S = 10
 # apply twice, so those never go to the agent either. A code a site emails is not
 # on this list: the agent reads it from the signed-in Gmail (rule 2).
 _NOT_FOR_AGENT = (
-    "captcha",
-    "a check only a person",
     "submit was clicked",
     "already exists on",
     "did not take the saved password",
@@ -67,12 +65,17 @@ class AgentRun:
     cost_usd: Optional[float] = None
     turns: Optional[int] = None
     problem: str = ""
+    timed_out: bool = False
+    quota_limited: bool = False
 
 
 def reset() -> None:
-    """Start a new run's count of agent tasks."""
+    """Start a new browser run with a fresh task count and quota memo."""
+    from common.llm import allow_quota_again
+
     global _started
     _started = 0
+    allow_quota_again(browser_only=True)
 
 
 def tasks_left(settings: Settings) -> int:
@@ -81,9 +84,9 @@ def tasks_left(settings: Settings) -> int:
 
 def reserve_task(settings: Settings) -> bool:
     """Share the per-run task limit with bounded non-application browser tasks."""
-    from common.llm import out_of_quota
+    from common.llm import browser_quota
     global _started
-    if not settings.browser_agent or tasks_left(settings) <= 0 or out_of_quota():
+    if not settings.browser_agent or tasks_left(settings) <= 0 or browser_quota():
         return False
     _started += 1
     return True
@@ -100,14 +103,15 @@ def cdp_endpoint(driver: Any) -> str:
 
 
 def should_take_over(settings: Settings, result: Any) -> bool:
-    from common.llm import out_of_quota
+    from common.llm import browser_quota
+    from .page_brain import human_verification_stop
 
-    if not settings.browser_agent or tasks_left(settings) <= 0 or out_of_quota():
+    if not settings.browser_agent or tasks_left(settings) <= 0 or browser_quota():
         return False
     if result.status not in (ApplyStatus.EXTERNAL_MANUAL, ApplyStatus.ERROR):
         return False
     detail = (result.detail or "").casefold()
-    return not any(reason in detail for reason in _NOT_FOR_AGENT)
+    return not human_verification_stop(detail) and not any(reason in detail for reason in _NOT_FOR_AGENT)
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +473,7 @@ def run_agent(
 
     `system` is appended to claude's system prompt: the agent's role and skill.
     """
-    from common.llm import _extract_json
+    from common.llm import _extract_json, note_out_of_quota
 
     started = time.monotonic()
     workdir.mkdir(parents=True, exist_ok=True)
@@ -513,6 +517,7 @@ def run_agent(
         except subprocess.TimeoutExpired:
             _stop(process)
             out, err = process.communicate()
+            run.timed_out = True
             run.problem = "it ran past %d seconds and was stopped" % settings.browser_agent_timeout_s
         except BaseException:
             # Ctrl-C or any other way out: the agent runs in its own session, so stop it here
@@ -534,12 +539,31 @@ def run_agent(
     if steps:
         (workdir / "steps.txt").write_text("\n".join(steps) + "\n", encoding="utf-8")
     outer = next((event for event in reversed(events) if event.get("type") == "result"), {})
-    if isinstance(outer, dict):
-        run.cost_usd = outer.get("total_cost_usd")
-        run.turns = outer.get("num_turns")
-        if outer.get("is_error") and not run.problem:
+    run.cost_usd = outer.get("total_cost_usd")
+    run.turns = outer.get("num_turns")
+    if run.problem:
+        return run
+    run.report = _extract_json(str(outer.get("result") or ""))
+    if outer.get("is_error") or (run.report is None and (process.returncode or not outer
+                                                         or str(outer.get("subtype", "")).startswith("error_"))):
+        diagnostics = [str(outer.get(key) or "") for key in ("terminal_reason", "result")]
+        errors = outer.get("errors")
+        if isinstance(errors, list):
+            diagnostics.extend(message for message in errors if isinstance(message, str))
+        for event in events:
+            if event.get("type") == "assistant" and event.get("error") == "rate_limit":
+                diagnostics.append("Claude rate limit")
+            info = event.get("rate_limit_info")
+            if event.get("type") == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
+                diagnostics.append("Claude rate limit")
+        diagnostics.extend([err or "", out if not events else ""])
+        run.quota_limited = any(note_out_of_quota(text, browser=True) for text in diagnostics)
+        if run.quota_limited:
+            run.report = None
+            run.problem = "Claude session or usage limit reached"
+            return run
+        if outer.get("is_error"):
             run.problem = "claude stopped: %s" % _stop_reason(outer)
-        run.report = _extract_json(str(outer.get("result") or ""))
     if run.report is None and not run.problem:
         run.problem = "its reply held no JSON report"
     return run
@@ -673,9 +697,9 @@ def to_result(driver: Any, run: AgentRun, previous: Any, dry_run: bool) -> Any:
     result = replace(previous, filled=filled, missing=missing)
     from .external import _current_url
     result.url = (_current_url(driver) if driver is not None else '') or previous.url
-    if run.report is None and str(run.problem or "").startswith("it ran past"):
+    if run.timed_out or run.quota_limited:
         result.status = ApplyStatus.EXTERNAL_MANUAL
-        result.detail = "needs you for: finishing this application by hand; the browser agent %s: %s" % (
+        result.detail = "needs you for: checking whether the application was sent; the browser agent stopped (%s): %s" % (
             run.problem, run.workdir)
     elif run.report is None:
         result.status = ApplyStatus.ERROR
@@ -840,8 +864,9 @@ def finish_application(
         run.report['_authorized_recipient'] = recipient
         run.report['_resume_name'] = resume_copy.name if resume_copy else ''
         run.report['_sender'] = settings.google_email or email
-    if run.report is None and note_out_of_quota(run.problem):
-        # It stopped in seconds without reaching the page, so the try is given back.
+    if run.report is None and run.problem.startswith("claude stopped:"):
+        run.quota_limited = note_out_of_quota(run.problem, browser=True)
+    if run.quota_limited and not (run.workdir / "steps.txt").exists():
         _started -= 1
     result = to_result(driver, run, previous, dry_run)
     if not dry_run:
@@ -874,6 +899,39 @@ def take_over(
         return result
     if not should_take_over(settings, result):
         return result
+
+    from .external import (
+        By, ExternalError, WebDriverException, _CHALLENGE_CSS, _HumanVerification,
+        _SAVED_SESSION_REQUIRED, _current_url, _page_text, _require_no_human_check,
+        application_fields, discover_fields, wants_account,
+    )
+    from .page_brain import human_verification_stop
+
+    detail = "needs you for: checking the current page by hand; could not assess it for browser agent handoff"
+    try:
+        handle = driver.current_window_handle
+        url = _current_url(driver)
+        text = _page_text(driver)
+        # Use the native widget selector, but unlike challenge_shown, fail closed on a driver error.
+        if human_verification_stop(text) or any(
+            widget.is_displayed() for widget in driver.find_elements(By.CSS_SELECTOR, _CHALLENGE_CSS)
+        ):
+            raise _HumanVerification()
+        page = urlparse(url)
+        if not (handle and text and page.scheme in ("http", "https") and page.hostname):
+            return replace(result, status=ApplyStatus.EXTERNAL_MANUAL, detail=detail)
+        fields = discover_fields(driver, strict=True)
+        _require_no_human_check(driver, fields)
+        sign_in_required = settings.session_only and wants_account(driver, application_fields(fields))
+        if driver.current_window_handle != handle or _current_url(driver) != url or _page_text(driver) != text:
+            return replace(result, status=ApplyStatus.EXTERNAL_MANUAL, detail=detail)
+    except _HumanVerification:
+        return replace(result, status=ApplyStatus.EXTERNAL_MANUAL,
+                       detail="needs you for: human verification on the current page")
+    except (AttributeError, ExternalError, WebDriverException, ValueError):
+        return replace(result, status=ApplyStatus.EXTERNAL_MANUAL, detail=detail)
+    if sign_in_required:
+        return replace(result, status=ApplyStatus.EXTERNAL_MANUAL, detail=_SAVED_SESSION_REQUIRED)
     return finish_application(driver, job, profile, settings, resume_pdf, dry_run, result)
 
 
