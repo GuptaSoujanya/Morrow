@@ -36,6 +36,13 @@ def _env_float(key: str, default: float) -> float:
         return default
 
 
+def _env_application_limit(key: str, default: int) -> Optional[int]:
+    value = os.getenv(key, "").strip()
+    if value.casefold() == "all":
+        return None
+    return _env_int(key, default) if value else default
+
+
 def _env_bool(key: str, default: bool, invalid: Optional[bool] = None) -> bool:
     """Read a conventional boolean environment value.
 
@@ -95,8 +102,8 @@ def load_settings(
         "resume_path": os.getenv("RESUME_PATH", defaults.resume_path),
         "db_path": os.getenv("DB_PATH") or defaults.db_path,
         "daily_quota": _env_int("DAILY_QUOTA", defaults.daily_quota),
-        "target_applications": _env_int(
-            "TARGET_APPLICATIONS", defaults.target_applications
+        "target_applications": _env_application_limit(
+            "TARGET_APPLICATIONS", Settings.target_applications
         ),
         "max_candidates": _env_int("MAX_CANDIDATES", defaults.max_candidates),
         "llm_rank_top_n": _env_int("LLM_RANK_TOP_N", defaults.llm_rank_top_n),
@@ -178,8 +185,8 @@ def load_settings(
         ),
         "data_dir": os.getenv("DATA_DIR", defaults.data_dir),
         "external_apply": _env_bool("EXTERNAL_APPLY", defaults.external_apply),
-        "external_apply_limit": _env_int(
-            "EXTERNAL_APPLY_LIMIT", defaults.external_apply_limit
+        "external_apply_limit": _env_application_limit(
+            "EXTERNAL_APPLY_LIMIT", Settings.external_apply_limit
         ),
         "google_email": os.getenv("GOOGLE_EMAIL", defaults.google_email),
         "google_password": os.getenv("GOOGLE_PASSWORD", defaults.google_password),
@@ -197,7 +204,7 @@ def load_settings(
         "profile_repair_passes": _env_int("PROFILE_REPAIR_PASSES", defaults.profile_repair_passes),
         "profile_review_days": _env_int("PROFILE_REVIEW_DAYS", defaults.profile_review_days),
         "platforms": os.getenv("PLATFORMS", defaults.platforms),
-        "platform_limit": _env_int("PLATFORM_LIMIT", defaults.platform_limit),
+        "platform_limit": _env_application_limit("PLATFORM_LIMIT", Settings.platform_limit),
         "startup_jobs": _env_bool("STARTUP_JOBS", defaults.startup_jobs),
         "autofix": _env_bool("AUTOFIX", defaults.autofix),
         "leads_auto_reply": _env_bool("LEADS_AUTO_REPLY", defaults.leads_auto_reply),
@@ -221,6 +228,11 @@ def load_settings(
     }
     if overrides:
         values.update(overrides)
+
+    for limit_key in ("target_applications", "platform_limit", "external_apply_limit"):
+        limit = values[limit_key]
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError(f"{limit_key.upper()} must be a non-negative integer or 'all'")
 
     repo_root = Path(__file__).resolve().parent.parent
     for path_key in (

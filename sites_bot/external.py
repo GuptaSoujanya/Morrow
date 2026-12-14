@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from selenium.common.exceptions import (
@@ -30,13 +30,13 @@ from selenium.common.exceptions import (
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
-from . import browser_agent
+from . import browser_agent, page_brain
 from common.answers import _NOT_FOR_JUDGEMENT, match_option
 from common.browser import human_pause, human_type, safe_get
 from common.models import AnswerMode, ApplyResult, ApplyStatus, JobPosting, Profile, Settings
 from common.shared_files import atomic_write_text, locked_file
 from common import guardrails, paths
-from common.llm import out_of_quota
+from common.llm import browser_quota, out_of_quota
 
 
 logger = logging.getLogger(__name__)
@@ -146,6 +146,18 @@ _ONE_TIME_CODE = re.compile(
     r"|code (we|that was|just)? ?(e-?mailed|sent)|e-?mailed code|enter the code",
     re.I,
 )
+_CODE_PROMPT = re.compile(
+    r"\b(?:enter|type|input) (?:the |your )?(?:\d+[- ]digit )?"
+    r"(?:(?:verification|one[- ]time|email|sms) code|otp|"
+    r"(?:code|passcode|pin) (?:we (?:just )?|that (?:was )?)?(?:sent|emailed|texted))\b",
+    re.I,
+)
+_CODE_DELIVERY = re.compile(
+    r"\bwe(?: have|'ve)? (?:just )?(?:sent|emailed|texted) (?:you )?(?:a |your |the )?"
+    r"(?:\d+[- ]digit |verification |one[- ]time )?(?:code|passcode|pin|otp)\b",
+    re.I,
+)
+_CODE_CONTROL = re.compile(r"(?:verify(?: (?:code|email|phone))?|resend(?: (?:the )?code)?)", re.I)
 # Workday's forms carry a box labelled "This input is for robots only, do not
 # enter"; filling it marks the applicant as a bot.
 # Captchas and "type the text in the image" checks are for a person; a form
@@ -355,6 +367,7 @@ return controls.filter(el => {
     value: listbox ? (PLACEHOLDER.test(shown) ? '' : shown) : tag === 'select' ? '' : (el.value || pillOf(el)),
     options: tag === 'select' ? Array.from(el.options).map(o => o.text.trim()) : [],
     role: listbox ? 'listbox' : (el.getAttribute('role') || ''), autocomplete: el.getAttribute('aria-autocomplete') || '',
+    html_autocomplete: el.getAttribute('autocomplete') || '',
     checked: !!el.checked, accept: el.getAttribute('accept') || '', ident: el.id || '', scope: scopeOf(el)
   };
 });
@@ -430,6 +443,7 @@ class Field:
     accept: str = ""
     ident: str = ""
     scope: str = "page"
+    html_autocomplete: str = ""
 
     @property
     def question(self) -> str:
@@ -635,9 +649,9 @@ def decline_option(options: List[str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def discover_fields(driver: Any) -> List[Field]:
+def discover_fields(driver: Any, *, strict: bool = False) -> List[Field]:
     try:
-        raw = driver.execute_script(_FIELDS_SCRIPT) or []
+        raw = driver.execute_script(_FIELDS_SCRIPT)
     except TimeoutException:
         # One careers page hung the renderer: every later read spent the same minute
         # and came back empty, so the page kept being treated as "no form yet" and a
@@ -645,10 +659,20 @@ def discover_fields(driver: Any) -> List[Field]:
         logger.warning("The page stopped answering; giving this one up.")
         raise
     except WebDriverException as exc:
+        if strict:
+            raise
         logger.warning("Could not read the form (%s): %s", type(exc).__name__, exc)
         return []
+    if strict and (not isinstance(raw, list) or any(
+        not isinstance(item, dict) or item.get("el") is None
+        or not all(isinstance(item.get(key), str)
+                   for key in ("kind", "label", "name", "ident", "scope", "html_autocomplete"))
+        or not isinstance(item.get("options"), list)
+        for item in raw
+    )):
+        raise ExternalError("Field discovery returned an incomplete snapshot")
     fields = []  # type: List[Field]
-    for item in raw:
+    for item in raw or []:
         if not isinstance(item, dict) or item.get("el") is None:
             continue
         fields.append(
@@ -667,6 +691,7 @@ def discover_fields(driver: Any) -> List[Field]:
                 accept=str(item.get("accept") or ""),
                 ident=str(item.get("ident") or ""),
                 scope=str(item.get("scope") or "page"),
+                html_autocomplete=str(item.get("html_autocomplete") or ""),
             )
         )
     return fields
@@ -736,7 +761,7 @@ def google_sign_in_controls(driver: Any) -> List[Any]:
     return controls
 
 
-def _click(driver: Any, element: Any) -> None:
+def _click(driver: Any, element: Any, *, guard_verification: bool = False) -> None:
     try:
         driver.execute_script(_SCROLL_SCRIPT, element)
     except WebDriverException:
@@ -744,6 +769,8 @@ def _click(driver: Any, element: Any) -> None:
     try:
         element.click()
     except (ElementClickInterceptedException, WebDriverException) as exc:
+        if guard_verification:
+            _require_no_human_check(driver, discover_fields(driver))
         logger.debug("Click fell back to the DOM (%s)", type(exc).__name__)
         driver.execute_script(_CLICK_SCRIPT, element)
 
@@ -987,7 +1014,7 @@ def return_to(driver: Any, handle: str, keep: List[str]) -> None:
         raise NoSuchWindowException("The browser has no window left: it was closed or it crashed.")
 
 
-def settled_fields(driver: Any, settle_s: Optional[float] = None) -> List[Field]:
+def settled_fields(driver: Any, settle_s: Optional[float] = None, *, guard_verification: bool = False) -> List[Field]:
     """discover_fields, once the page has drawn something.
 
     Workday builds its page with script after the address changes. Looking the
@@ -1000,6 +1027,8 @@ def settled_fields(driver: Any, settle_s: Optional[float] = None) -> List[Field]
     counted, steady_since = -1, 0.0
     while True:
         fields = discover_fields(driver)
+        if guard_verification:
+            _require_no_human_check(driver, fields)
         now = time.monotonic()
         if len(fields) != counted:
             counted, steady_since = len(fields), now
@@ -1015,7 +1044,7 @@ def settled_fields(driver: Any, settle_s: Optional[float] = None) -> List[Field]
 
 def reveal_form(driver: Any, settle_s: Optional[float] = None) -> List[Field]:
     """The form's fields, clicking through an 'Apply' button or two when the page starts with the posting."""
-    fields = settled_fields(driver, settle_s)
+    fields = settled_fields(driver, settle_s, guard_verification=True)
     if len(fields) >= 2:
         return fields
     for _ in range(2):
@@ -1040,17 +1069,21 @@ def reveal_form(driver: Any, settle_s: Optional[float] = None) -> List[Field]:
                 candidates.append((0 if re.search(r"manual", text, re.I) else 1, len(candidates), control))
         if not candidates:
             break
-        _click(driver, min(candidates)[2])
+        _require_no_human_check(driver)
+        _click(driver, min(candidates)[2], guard_verification=True)
         deadline = time.monotonic() + FORM_WAIT_S
         while time.monotonic() < deadline:
             new = [handle for handle in driver.window_handles if handle not in before]
             if new:
                 driver.switch_to.window(new[-1])
             fields = discover_fields(driver)
+            _require_no_human_check(driver, fields)
             if len(fields) >= 2:
                 return fields
             time.sleep(POLL_S)
-    return discover_fields(driver)
+    fields = discover_fields(driver)
+    _require_no_human_check(driver, fields)
+    return fields
 
 
 def application_fields(fields: List[Field]) -> List[Field]:
@@ -1076,24 +1109,20 @@ def find_form_with_help(
 ) -> Tuple[List[Field], str]:
     """(fields, why there are none) for a page that shows no form.
 
-    A removed posting is named from its text, a human check is screenshotted
-    and left to you, and otherwise the page brain may click one control at a
-    time, up to page_brain.MAX_STEPS.
+    A removed posting is named from its text. Human verification stops the
+    native flow; otherwise the page brain may click up to page_brain.MAX_STEPS times.
     """
-    from . import page_brain
     from .application_brain import mailbox
 
     client = getattr(answer_engine, "client", None)
     for _ in range(page_brain.MAX_STEPS):
+        _require_no_human_check(driver, discover_fields(driver))
         if mailbox(driver):
             return [], ""
         text = _page_text(driver)
         gone = page_brain.dead_reason(text)
         if gone:
             return [], "the posting is gone: %s" % gone
-        if challenge_shown(driver) or page_brain.human_check(text):
-            shot = page_brain.save_screenshot(driver, settings, "check")
-            return [], "the site shows a check only a person may answer (screenshot: %s)" % shot
         if out_of_quota():
             return [], "waiting for the model: %s" % out_of_quota()
         if not settings.judge_answers or client is None or not client.available():
@@ -1108,8 +1137,11 @@ def find_form_with_help(
             return [], ""
         shot = page_brain.save_screenshot(driver, settings, "stuck")
         step = page_brain.next_step(client, shot, _current_url(driver), text, [label for _, label in controls], job)
+        _require_no_human_check(driver, discover_fields(driver))
         if step is None:
             return [], "the page brain gave no usable answer (screenshot: %s)" % shot
+        if step.action == "stop" and page_brain.human_verification_stop(step.reason):
+            raise _HumanVerification()
         if step.action == "dead":
             return [], "the posting is gone: %s" % step.reason
         if step.action == "stop":
@@ -1119,7 +1151,7 @@ def find_form_with_help(
             return [], "the only way in is %r, which needs you (screenshot: %s)" % (label, shot)
         logger.info("      page brain: clicking %r (%s)", label, step.reason)
         before = set(driver.window_handles)
-        _click(driver, element)
+        _click(driver, element, guard_verification=True)
         human_pause(2.0, 4.0)
         new = [handle for handle in driver.window_handles if handle not in before]
         if new:
@@ -1560,6 +1592,8 @@ def fill_form(
     writer: Optional[Writer] = None,
     settings: Optional[Settings] = None,
     insist: bool = False,
+    *,
+    guard_verification: bool = False,
 ) -> FormOutcome:
     """Fill every control the bot can answer for; name the required ones it cannot.
 
@@ -1569,6 +1603,12 @@ def fill_form(
     where an unanswered one is reported rather than passed over.
     """
     outcome = FormOutcome()
+
+    def check(current: Sequence[Field] | None = None) -> None:
+        if guard_verification:
+            _require_no_human_check(driver, discover_fields(driver) if current is None else current, outcome)
+
+    check(fields)
     values = known_values(profile)
     emailed = {}  # type: Dict[str, Optional[str]]
     radios = {}  # type: Dict[str, List[Field]]
@@ -1579,7 +1619,9 @@ def fill_form(
         elif item.kind == "checkbox":
             checkboxes.setdefault(item.name or item.group or item.label, []).append(item)
 
-    if settings is not None and any(_ONE_TIME_CODE.search(item.question or item.name) for item in fields):
+    if not guard_verification and settings is not None and any(
+        _ONE_TIME_CODE.search(item.question or item.name) for item in fields
+    ):
         # This page will email a code, and the only inbox the bot can read is the one
         # signed in to this browser: an address it cannot open leaves the form stuck.
         from .accounts import account_email
@@ -1587,6 +1629,7 @@ def fill_form(
         values["email"] = account_email(settings) or values.get("email", "")
 
     for item in fields:
+        check()
         label = item.question or item.name
         if item.kind in ("radio", "checkbox"):
             continue
@@ -1600,11 +1643,13 @@ def fill_form(
             if _COVER.search(hint) and not for_resume:
                 (outcome.missing if item.required else outcome.skipped).append(label or "Cover letter")
             elif resume_pdf is not None and resume_pdf.is_file() and (for_resume or not label or "pdf" in item.accept.lower()):
+                check()
                 attached = attach_file(driver, item.element, resume_pdf)
                 if not attached:
                     # A React form can replace its upload field while it settles (Dover's did): attach once
                     # more to the field with the same identity, never to another one.
                     again = _current_upload(driver, item)
+                    check()
                     attached = again is not item and attach_file(driver, again.element, resume_pdf)
                 if attached:
                     outcome.filled.append(label or "Resume")
@@ -1619,13 +1664,14 @@ def fill_form(
         if _CHALLENGE.search(label):
             outcome.missing.append("%s (a check only a person may answer)" % label)
             continue
-        if _ONE_TIME_CODE.search(label) and item.kind != "password":
+        if not guard_verification and _ONE_TIME_CODE.search(label) and item.kind != "password":
             # Oracle Cloud's gate has four boxes the inbox could fill; waiting a minute
             # for each one costs four minutes to learn the same thing once would.
             if "code" not in emailed:
                 emailed["code"] = _emailed_code(driver, settings)
             code = emailed["code"]
             if code:
+                check()
                 _fill_text(driver, item, code, outcome)
             else:
                 outcome.missing.append("%s (the code the site emailed)" % label)
@@ -1640,6 +1686,7 @@ def fill_form(
             (outcome.missing if item.required else outcome.skipped).append(label)
             continue
         options = real_options(combobox_options(driver, item.element) if item.is_combobox else item.options)
+        check()
         if (item.kind == "select" or item.is_combobox) and detect_ats(_current_url(driver)) == "ycombinator":
             phone_option = _yc_phone_option(profile, options)
             if phone_option is not None:
@@ -1674,6 +1721,7 @@ def fill_form(
         if not value:
             (outcome.missing if wanted else outcome.skipped).append(label)
             continue
+        check()
         if item.kind == "select" or (item.is_combobox and options):
             _fill_choice(driver, item, value, options, answer_engine, outcome)
         elif item.kind in _TEXT_KINDS and item.kind != "textarea" and _PLACE.search(" ".join((label, item.name))):
@@ -1683,12 +1731,15 @@ def fill_form(
 
     _recheck(driver, fields, outcome)
     for group in radios.values():
+        check()
         _fill_radio_group(driver, group, answer_engine, outcome)
     for group in checkboxes.values():
+        check()
         if len(group) == 1:
             _fill_single_checkbox(driver, group[0], answer_engine, outcome)
         else:
             _fill_checkbox_group(driver, group, answer_engine, outcome)
+    check()
     return outcome
 
 
@@ -1703,6 +1754,50 @@ def challenge_shown(driver: Any) -> bool:
         return any(element.is_displayed() for element in driver.find_elements(By.CSS_SELECTOR, _CHALLENGE_CSS))
     except WebDriverException:
         return False
+
+
+class _HumanVerification(Exception):
+    def __init__(self, label: str = "", outcome: FormOutcome | None = None) -> None:
+        super().__init__(label)
+        self.label = label
+        self.outcome = outcome
+
+
+def _require_no_human_check(
+    driver: Any, fields: Sequence[Field] = (), outcome: FormOutcome | None = None,
+) -> None:
+    if challenge_shown(driver):
+        raise _HumanVerification("captcha", outcome)
+    text = _page_text(driver)
+    if page_brain.human_check(text):
+        raise _HumanVerification(outcome=outcome)
+    code_prompt = _CODE_PROMPT.search(text) or (
+        _CODE_DELIVERY.search(text) and re.search(r"\b(?:enter|type|input) the code\b", text, re.I)
+    )
+    for item in fields:
+        if item.scope == "furniture":
+            continue
+        label = item.question or item.name
+        if _CHALLENGE.search(label) and not HONEYPOT.search(label):
+            raise _HumanVerification(label, outcome)
+        if item.kind not in (*_TEXT_KINDS, "password") or HONEYPOT.search(label):
+            continue
+        if "one-time-code" in item.html_autocomplete.casefold().split():
+            raise _HumanVerification("one-time verification code", outcome)
+        if _CODE_PROMPT.match(label):
+            raise _HumanVerification("one-time verification code", outcome)
+        for hint in (item.question, item.name, item.ident):
+            hint = re.sub(r"(?<=[a-z])(?=[A-Z])|[_-]+", " ", hint)
+            hint = re.sub(r"^(?:enter|type|input) (?:the |your )?", "", hint, flags=re.I)
+            if (_ONE_TIME_CODE.match(hint) or re.match(r"(?:sms|email|mfa|2fa) code\b", hint, re.I)
+                    or (code_prompt and re.fullmatch(r"(?:code|pin|passcode)\W*", hint, re.I))):
+                raise _HumanVerification("one-time verification code", outcome)
+    # Copy alone might be a help article; require an actionable verification control.
+    if code_prompt and any(
+        _CODE_CONTROL.fullmatch(_control_text(control)) and not _control_in_furniture(driver, control)
+        for control in _visible_controls(driver)
+    ):
+        raise _HumanVerification("one-time verification code", outcome)
 
 
 def find_submit(driver: Any) -> Optional[Any]:
@@ -1784,16 +1879,23 @@ def find_next(driver: Any) -> Optional[Any]:
     return None
 
 
-def _form_signature(driver: Any) -> Tuple[str, Tuple[str, ...]]:
-    return _current_url(driver), tuple(sorted(item.question or item.name for item in discover_fields(driver)))
+def _form_signature(driver: Any, guard_verification: bool) -> Tuple[str, Tuple[str, ...]]:
+    fields = discover_fields(driver)
+    if guard_verification:
+        _require_no_human_check(driver, fields)
+    return _current_url(driver), tuple(sorted(item.question or item.name for item in fields))
 
 
-def next_page(driver: Any, step: Any) -> Tuple[bool, str]:
+def next_page(driver: Any, step: Any, *, guard_verification: bool = False) -> Tuple[bool, str]:
     """Click Next and wait for a different set of fields; (moved, what the site said if not)."""
-    before = _form_signature(driver)
-    _click(driver, step)
+    before = _form_signature(driver, guard_verification)
+    if guard_verification:
+        _click(driver, step, guard_verification=True)
+    else:
+        _click(driver, step)
     deadline = time.monotonic() + FORM_WAIT_S
     while True:
+        signature = _form_signature(driver, guard_verification)
         try:
             errors = [
                 _clean(element.text)
@@ -1803,22 +1905,30 @@ def next_page(driver: Any, step: Any) -> Tuple[bool, str]:
         except WebDriverException:
             errors = []
         if errors:
-            return False, "the site reported: %s" % "; ".join(errors)[:300]
-        if _form_signature(driver) != before:
+            message = "; ".join(errors)
+            if guard_verification and page_brain.human_verification_stop(message):
+                raise _HumanVerification()
+            return False, "the site reported: %s" % message[:300]
+        if signature != before:
             human_pause(0.8, 1.6)
+            if guard_verification:
+                _require_no_human_check(driver, discover_fields(driver))
             return True, ""
         if time.monotonic() >= deadline:
             return False, "nothing changed within %d seconds of clicking %s" % (int(FORM_WAIT_S), _control_text(step) or "Next")
         time.sleep(POLL_S)
 
 
-def repair_refused(driver: Any, engine: Any, error: str) -> List[str]:
+def repair_refused(driver: Any, engine: Any, error: str, *, guard_verification: bool = False) -> List[str]:
     """Re-answer the text boxes the site marked invalid, in the shape its error asks; the questions changed."""
     correct = getattr(engine, "correct", None)
     if correct is None:
         return []
     fixed = []  # type: List[str]
-    for item in discover_fields(driver):
+    fields = discover_fields(driver)
+    if guard_verification:
+        _require_no_human_check(driver, fields)
+    for item in fields:
         if item.kind not in ("text", "number", "textarea") or item.is_combobox or not item.value:
             continue
         try:
@@ -1829,6 +1939,8 @@ def repair_refused(driver: Any, engine: Any, error: str) -> List[str]:
         if not invalid or not label or HONEYPOT.search(label) or _ACCOUNT.search(label):
             continue
         value = correct(label, item.value, error)
+        if guard_verification:
+            _require_no_human_check(driver)
         if value and set_text(driver, item.element, value):
             fixed.append(label)
     return fixed
@@ -1844,12 +1956,15 @@ def confirmation_words(text: str) -> str:
     return ""
 
 
+_SUBMIT_ALERT_LIMIT = 300
+
+
 def wait_for_confirmation(driver: Any, timeout_s: float = CONFIRM_WAIT_S) -> Tuple[bool, str]:
     deadline = time.monotonic() + timeout_s
     while True:
+        fields = discover_fields(driver)
+        _require_no_human_check(driver, fields)
         marker = confirmation_words(_page_text(driver))
-        if marker:
-            return True, "the site says: %s" % marker
         try:
             errors = [
                 _clean(element.text)
@@ -1858,10 +1973,15 @@ def wait_for_confirmation(driver: Any, timeout_s: float = CONFIRM_WAIT_S) -> Tup
             ]
         except WebDriverException:
             errors = []
-        if errors:
-            return False, "the site reported: %s" % "; ".join(errors)[:300]
+        message = "; ".join(errors)
+        if page_brain.human_verification_stop(message):
+            raise _HumanVerification()
+        if marker:
+            return True, "the site says: %s" % marker
+        if message:
+            return False, "the site reported: %s" % message[:_SUBMIT_ALERT_LIMIT]
         url = _current_url(driver).lower()
-        if _confirmation_url(url) and not discover_fields(driver):
+        if _confirmation_url(url) and not fields:
             return True, "confirmation page %s" % url
         if time.monotonic() >= deadline:
             return False, "no confirmation within %d seconds" % int(timeout_s)
@@ -1883,10 +2003,6 @@ def apply_here(
     dry_run: bool,
 ) -> ExternalResult:
     """Apply on the page the browser is showing; never submit a half-filled form."""
-    from .accounts import sign_in
-
-    from .cold_email import harvest_contacts
-
     url = _current_url(driver)
     ats = detect_ats(url)
     result = ExternalResult(status=ApplyStatus.EXTERNAL_MANUAL, url=url, ats=ats, resume=str(resume_pdf or ""))
@@ -1904,6 +2020,38 @@ def apply_here(
     if ats in NOT_A_CAREER_SITE:
         result.detail = "%s applications need a %s session; finish this one by hand" % (ats, ats)
         return result
+    try:
+        return _apply_native_form(driver, job, profile, answer_engine, settings, resume_pdf, dry_run, result)
+    except _HumanVerification as check:
+        if check.outcome is not None:
+            result.filled += check.outcome.filled
+        result.detail = _describe_human_check(driver, settings, result, check)
+        return result
+
+
+def _describe_human_check(driver: Any, settings: Settings, result: ExternalResult, check: _HumanVerification) -> str:
+    result.url = _current_url(driver) or result.url
+    if check.label:
+        result.missing = ["%s (a check only a person may answer)" % check.label]
+        return "needs you for: %s" % result.missing[0]
+    shot = page_brain.save_screenshot(driver, settings, "check")
+    return "the site shows a check only a person may answer (screenshot: %s)" % shot
+
+
+_SAVED_SESSION_REQUIRED = (
+    "the site requires interactive sign-in or registration and no usable saved session; finish this one by hand"
+)
+
+
+def _apply_native_form(
+    driver: Any, job: JobPosting, profile: Profile, answer_engine: Any, settings: Settings,
+    resume_pdf: Optional[Path], dry_run: bool, result: ExternalResult,
+) -> ExternalResult:
+    from .accounts import sign_in
+    from .cold_email import harvest_contacts
+
+    url, ats = result.url, result.ats
+    _require_no_human_check(driver, discover_fields(driver))
     harvest_contacts(driver, job, settings, "career page %s" % (urlparse(url).netloc or ats or "the employer"))
     said = already_applied(driver)
     if said:
@@ -1923,8 +2071,6 @@ def apply_here(
         result.detail = "%s: %s" % (SAME_SITE_WAITING, waiting)
         return result
 
-    from .page_brain import dead_reason
-
     fields = application_fields(reveal_form(driver))
     recipient = mailbox(driver)
     if recipient:
@@ -1933,7 +2079,7 @@ def apply_here(
         return result
     stuck = ""
     if len(fields) < 2:
-        gone = dead_reason(_page_text(driver))
+        gone = page_brain.dead_reason(_page_text(driver))
         if gone:
             result.status, result.detail = GONE, "the posting is gone: %s" % gone
             return result
@@ -1959,13 +2105,19 @@ def apply_here(
     for _ in range(2):
         if not wants_account(driver, fields):
             break
+        if settings.session_only:
+            result.url = _current_url(driver) or result.url
+            result.detail = _SAVED_SESSION_REQUIRED
+            return result
         if ats == "ycombinator" or detect_ats(_current_url(driver)) == "ycombinator":
             # YC uses the candidate's existing shared account, not a generated
             # per-employer password. A saved signed-in session needs no action.
             result.detail = ("Sign in to your existing YC / Work at a Startup candidate account in this browser, "
                              "then retry this role: %s" % url)
             return result
+        _require_no_human_check(driver, discover_fields(driver))
         ok, how = sign_in(driver, settings, profile, dry_run)
+        _require_no_human_check(driver, discover_fields(driver))
         if not ok:
             result.detail = "the site asks for an account: %s" % how
             return result
@@ -1987,7 +2139,7 @@ def apply_here(
     writer = long_answer_writer(settings, answer_engine, job)
     saw_file_input = False
     for page in range(1, MAX_PAGES + 1):
-        outcome = fill_form(driver, fields, profile, answer_engine, resume_pdf, writer, settings)
+        outcome = fill_form(driver, fields, profile, answer_engine, resume_pdf, writer, settings, guard_verification=True)
         result.filled += outcome.filled
         result.missing = outcome.missing
         saw_file_input = saw_file_input or any(item.kind == "file" for item in fields)
@@ -2002,12 +2154,11 @@ def apply_here(
                 held,
                 len(outcome.skipped),
             )
-            fields = application_fields(settled_fields(driver))
-            outcome = fill_form(driver, fields, profile, answer_engine, None, writer, settings, insist=True)
+            fields = application_fields(settled_fields(driver, guard_verification=True))
+            outcome = fill_form(driver, fields, profile, answer_engine, None, writer, settings,
+                                insist=True, guard_verification=True)
             result.filled += outcome.filled
             result.missing = outcome.missing
-        if challenge_shown(driver):
-            result.missing.append("captcha (a check only a person may answer)")
         if result.missing:
             result.detail = "needs you for: %s" % "; ".join(result.missing)
             return result
@@ -2019,13 +2170,18 @@ def apply_here(
             result.status = DRY_RUN
             result.detail = "dry run: page %d filled (%d fields), the next page was not opened" % (page, len(result.filled))
             return result
-        moved, problem = next_page(driver, step)
-        if not moved and problem.startswith("the site reported") and repair_refused(driver, answer_engine, problem):
-            moved, problem = next_page(driver, step)
+        moved, problem = next_page(driver, step, guard_verification=True)
+        if (not moved and problem.startswith("the site reported")
+                and repair_refused(driver, answer_engine, problem, guard_verification=True)):
+            moved, problem = next_page(driver, step, guard_verification=True)
         if not moved:
             result.detail = "page %d did not move on: %s" % (page, problem)
             return result
         fields = discover_fields(driver)
+        if settings.session_only and wants_account(driver, application_fields(fields)):
+            result.url = _current_url(driver) or result.url
+            result.detail = _SAVED_SESSION_REQUIRED
+            return result
     else:
         result.detail = "the form still had more pages after %d; finish it by hand" % MAX_PAGES
         return result
@@ -2048,24 +2204,29 @@ def apply_here(
         result.detail = "dry run: %d fields filled, Submit found, nothing sent" % len(result.filled)
         return result
 
+    submitted_fields = discover_fields(driver)
+    _require_no_human_check(driver, submitted_fields)
     try:
-        _click(driver, submit)
+        # A click that raises may already have submitted the form; never replay it.
+        submit.click()
+        confirmed, detail = wait_for_confirmation(driver, CONFIRM_WAIT_S)
+        if not confirmed and not detail.startswith("the site reported"):
+            quote = _confirmed_by_brain(driver, job, settings, answer_engine)
+            if quote:
+                confirmed, detail = True, "the site says (read by the page brain): %s" % quote
+        refused = _submit_refused(driver, detail, submitted_fields) if not confirmed else ""
+    except _HumanVerification as check:
+        result.status = ApplyStatus.ERROR
+        result.detail = "Submit was clicked but %s" % _describe_human_check(driver, settings, result, check)
+        return result
     except WebDriverException as exc:
-        # The click may have gone through before the error, so this is held back like
-        # any other unconfirmed submit rather than retried as a plain error.
         result.status = ApplyStatus.ERROR
         result.detail = "Submit was clicked but the browser then failed: %s" % type(exc).__name__
         return result
-    confirmed, detail = wait_for_confirmation(driver, CONFIRM_WAIT_S)
-    if not confirmed and not detail.startswith("the site reported"):
-        quote = _confirmed_by_brain(driver, job, settings, answer_engine)
-        if quote:
-            confirmed, detail = True, "the site says (read by the page brain): %s" % quote
     if confirmed:
         result.status = ApplyStatus.APPLIED_EXTERNAL
         result.detail = detail
         return result
-    refused = _submit_refused(driver, detail)
     if refused:
         result.detail = "the site turned the Submit click down: %s" % refused
         return result
@@ -2074,38 +2235,54 @@ def apply_here(
     return result
 
 
-def _submit_refused(driver: Any, said: str) -> str:
+def _submit_refused(driver: Any, said: str, submitted_fields: Sequence[Field]) -> str:
     """Why a clicked Submit sent nothing, or "" when a quiet success cannot be ruled out.
 
     Only an explicit validation rejection permits a correction and another click.
     A form can reset after a successful send, so empty fields alone are not evidence
     that nothing was sent.
     """
-    if said.startswith("the site reported"):
-        message = said.partition(":")[2]
-        if re.search(r"timeout|timed out|server|network|connection|something went wrong|try again", message, re.I):
+    prefix = "the site reported: "
+    if not said.startswith(prefix):
+        return ""
+    message = said.removeprefix(prefix)
+    if len(message) >= _SUBMIT_ALERT_LIMIT or re.search(
+        r"timeout|timed out|server|network|connection|something went wrong|try again"
+        r"|\b(?:confirmation|receipt|delivery|delivered|undeliverable|notification)\b", message, re.I,
+    ):
+        return ""
+
+    labels: set[str] = set()
+    for item in application_fields(discover_fields(driver)):
+        if not any(original.element == item.element for original in submitted_fields):
+            continue
+        label = _norm(item.question.rstrip(" *:"))
+        if label not in ("", "field", "answer", "question", "selection", "upload"):
+            labels.add(label)
+        if label == "phone" and item.kind == "tel":
+            labels.add("phone number")
+
+    for alert in message.split("; "):
+        rejection = re.fullmatch(r"(.+?) (?:is|are) (?:invalid|required|missing|empty|too (?:large|long|short))\.?",
+                                 _norm(alert))
+        if rejection is None or rejection[1] not in labels or not re.search(
+            r"\b(?:phone|email|e-mail|name|resume|cv|attachment|file|field|answer|question|"
+            r"date|salary|experience|location|address|number|selection|upload)\b", rejection[1],
+        ):
             return ""
-        field = re.search(r"\b(?:phone|email|e-mail|name|resume|cv|attachment|file|field|answer|question|"
-                          r"date|salary|experience|location|address|number|selection|upload)\b", message, re.I)
-        invalid = re.search(r"\b(?:invalid|required|missing|must|empty|too large|too long|too short)\b|"
-                            r"please (?:enter|select|provide|attach)", message, re.I)
-        if field and invalid:
-            return said
-    return ""
+    return said
 
 
 def _confirmed_by_brain(driver: Any, job: JobPosting, settings: Settings, answer_engine: Any) -> str:
     """After a Submit with no confirmation it knows, let the page brain read the page; "" when it cannot tell."""
-    from . import page_brain
-
     client = getattr(answer_engine, "client", None)
     if not settings.judge_answers or client is None or not client.available():
         return ""
     text = _page_text(driver)
-    if challenge_shown(driver) or page_brain.human_check(text):
-        return ""
+    _require_no_human_check(driver, discover_fields(driver))
     shot = page_brain.save_screenshot(driver, settings, "submitted")
     quote = page_brain.confirmation(client, shot, _current_url(driver), text, job)
+    _require_no_human_check(driver, discover_fields(driver))
     logger.info("      page brain on the submitted page: %s", quote or "no confirmation it can quote")
     return quote
 
@@ -2262,9 +2439,9 @@ def pending_company_sites(settings: Settings) -> List[Dict[str, str]]:
 # inbox, a password you set by hand. Trying them again changes nothing. One where
 # Submit was already clicked may have gone through, and a retry would apply twice.
 _WAITS_ON_YOU = re.compile(
-    r"^needs you for(?!: password\*?$)|^submit was clicked|needs a code it emails|already exists on|verified first"
+    r"^needs you for(?!: password\*?$)|needs a code it emails|already exists on|verified first"
     r"|sent a verification email"
-    r"|did not take the saved password|captcha|a check only a person|browser agent did not report",
+    r"|did not take the saved password|browser agent did not report",
     re.I,
 )
 
@@ -2282,16 +2459,14 @@ _FOR_THE_AGENT = re.compile(
 )
 # Trying these again either applies twice or repeats a failure the agent already had.
 _NEVER_AGAIN = re.compile(
-    r"^submit was clicked|already exists on|did not take the saved password|captcha"
-    r"|a check only a person|browser agent did not report|^the browser agent stopped"
+    r"already exists on|did not take the saved password|browser agent did not report|^the browser agent stopped"
     r"|by email only",
     re.I,
 )
 
 
 # Walls that have since been taken down, so the stop they caused says nothing about what
-# another try would do. They are worth one on their own, ahead of every other rule here,
-# including the ones that otherwise retire a posting for good:
+# another try would do. They never override human verification or an uncertain Submit:
 #   - a form marking its questions optional while keeping Next disabled: the second,
 #     insisting pass answers those now;
 #   - an upload the browser itself refused (ERR_ACCESS_DENIED), which the employer's form
@@ -2304,6 +2479,9 @@ def retryable(entry: Dict[str, str], agent: bool = False) -> bool:
     """Whether another try can get further: the bot stopped on its own side, or the agent can clear the wall."""
     why = entry.get("why", "")
     if not entry.get("site"):
+        return False
+    if (why == _SAVED_SESSION_REQUIRED or why.casefold().startswith("submit was clicked")
+            or page_brain.human_verification_stop(why)):
         return False
     if _NOW_HANDLED.search(why):
         return True
@@ -2350,6 +2528,8 @@ def retry_pending(
     per_company = ledger.open_per_company()
     home = driver.current_window_handle
     for entry in [entry for entry in pending_company_sites(settings) if retryable(entry, settings.browser_agent)]:
+        if browser_quota():
+            break
         company = (entry.get("company") or "").casefold()
         job = job_from_entry(entry)
         own = guardrails.guard_job(profile, job) or guardrails.own_company(profile, url=entry.get("site", ""))

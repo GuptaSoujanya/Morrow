@@ -328,7 +328,7 @@ class Settings:
     db_path: str = "user/db/naukri_bot.db"
 
     daily_quota: int = 50
-    target_applications: int = 50
+    target_applications: Optional[int] = 50
     max_candidates: int = 400
     llm_rank_top_n: int = 150
     # The one score gate. Setup writes it into a fresh .env (local_setup.VOLUME_DEFAULTS) and the
@@ -480,7 +480,7 @@ class Settings:
     external_apply: bool = False
     # Employer-site applications attempted per run. Each takes a few minutes
     # and opens a site the bot has never seen, so the number stays small.
-    external_apply_limit: int = 5
+    external_apply_limit: Optional[int] = 5
     # The Google account to pick when a career site offers "Continue with
     # Google". Each run with EXTERNAL_APPLY first makes sure the bot's browser
     # is signed in to it: the email is typed, then the password when one is
@@ -519,7 +519,7 @@ class Settings:
     # Other job boards (python3 -m sites_bot.platforms): which ones a run works
     # on by default, and applications per board per run.
     platforms: str = "hirist,instahyre"
-    platform_limit: int = 10
+    platform_limit: Optional[int] = 10
     # Startup jobs (python3 -m sites_bot.startup_jobs): YC posts and HN "Who is hiring?".
     startup_jobs: bool = False
     # python3 -m diagnose.autofix: apply the audit's settings and answer fixes and hand the code
@@ -631,6 +631,7 @@ class RunSummary:
     results: List[ApplyResult] = field(default_factory=list)
     started_at: str = field(default_factory=lambda: datetime.now().isoformat())
     finished_at: str = ""
+    login_required: bool = False
 
 
 __all__ = [

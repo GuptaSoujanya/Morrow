@@ -9,12 +9,17 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from naukri_bot import update_profile as up
+from common import browser, config, memory, profile, profile_plan
+from common.connections import BrowserProfileLocked
+from common.models import LoginResult, Profile, Settings
+from naukri_bot import auth
 
 
 # --- the dot toggle -----------------------------------------------------------
@@ -119,6 +124,9 @@ class _FakeProfilePage:
         self.editor_value = ""
         self.selected_all = False
         self.saves = 0
+        self.writes = 0
+        self.editor_opens = 0
+        self.quit_calls = 0
         self.navigations = []
         self.current_url = "about:blank"
 
@@ -127,6 +135,9 @@ class _FakeProfilePage:
         self.navigations.append(url)
         self.current_url = url
         self.editor_open = False  # a reload discards an open editor
+
+    def quit(self) -> None:
+        self.quit_calls += 1
 
     def find_elements(self, by, selector):
         if selector == up._HEADLINE_CARD:
@@ -152,6 +163,7 @@ class _FakeProfilePage:
     # Page behaviour -------------------------------------------------------------
     def click(self, kind):
         if kind == "edit":
+            self.editor_opens += 1
             self.editor_open = True
             self.editor_value = self.headline
             self.selected_all = False
@@ -172,6 +184,7 @@ class _FakeProfilePage:
             self._accept(self.editor_value + "".join(keys))
 
     def _accept(self, value):
+        self.writes += 1
         self.editor_value = value[:-1] if self.mangle else value
 
 
@@ -451,3 +464,185 @@ def test_locked_browser_stops_without_retrying(monkeypatch):
     monkeypatch.setattr(up, "run_once", blocked)
     assert up.main([]) == up.EXIT_BROWSER_LOCKED
     assert calls == [1]
+
+
+@pytest.fixture
+def planned_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Settings, profile_plan.ProfilePlan, _FakeProfilePage]:
+    settings = Settings(email="t@e.com", password="p", llm_backend="codex-cli", dry_run=False,
+                        upload_resume_daily=True, profile_review_days=1,
+                        profile_update_state_path=str(tmp_path / "slots.json"))
+    skills = ["Python", "Django", "PostgreSQL"]
+    plan = profile_plan.ProfilePlan(
+        headline="Backend Engineer | Python, Django and PostgreSQL | Internal reporting services",
+        key_skills=skills, target_roles=["Backend Engineer"], review=["summary: missing."],
+    )
+    facts = Profile(skills=skills)
+    page = _FakeProfilePage("Original fixture headline")
+    steps = []
+
+    def build(saved_facts: Profile, configured: Settings, *, persist: bool) -> profile_plan.ProfilePlan:
+        assert saved_facts is facts and configured.llm_backend == "codex-cli"
+        assert not steps, "plan once, before any browser session"
+        steps.append("plan")
+        return plan
+
+    def create_driver(configured: Settings) -> _FakeProfilePage:
+        assert steps == ["plan"], "never launch before planning or retry a save in a second session"
+        steps.append("session")
+        return page
+
+    def unexpected(*args: str, **kwargs: str) -> None:
+        pytest.fail("planned mode must not enter the scheduled or full-review path")
+
+    monkeypatch.setattr(config, "load_settings", lambda *args: settings)
+    monkeypatch.setattr(profile, "load_profile", lambda _: facts)
+    monkeypatch.setattr(profile_plan, "build_plan", build)
+    monkeypatch.setattr(browser, "create_driver", create_driver)
+    monkeypatch.setattr(auth, "ensure_logged_in", lambda *args: LoginResult(ok=True))
+    monkeypatch.setattr(memory, "MEMORY_DIR", tmp_path / "memory")
+    monkeypatch.setattr(up, "keep_log", lambda *args: None)
+    monkeypatch.setattr(up, "_screenshot", lambda *args: None)
+    monkeypatch.setattr(up, "run_once", unexpected)
+    monkeypatch.setattr(up, "_resume_to_upload", unexpected)
+    monkeypatch.setattr(up, "load_state", unexpected)
+    return settings, plan, page
+
+
+@pytest.mark.parametrize("already_correct", [False, True])
+def test_planned_headline_verifies_in_a_fresh_editor_and_records_only_the_field(planned_run, already_correct):
+    settings, plan, page = planned_run
+    page.headline = plan.headline if already_correct else page.headline
+
+    assert up.main(["--planned-headline"]) == up.EXIT_OK
+
+    assert page.headline == plan.headline
+    assert page.saves == page.writes == int(not already_correct)
+    assert page.navigations == [up.PROFILE_URL, up.PROFILE_URL]
+    assert page.editor_opens == 2 and page.quit_calls == 1
+    entry = memory.load_profiles()["naukri"]
+    assert entry["last_action"] == ("verified" if already_correct else memory.PROFILE_UPDATED)
+    assert "resume headline" in entry["notes"] and plan.headline not in entry["notes"]
+    assert not Path(settings.profile_update_state_path).exists()
+
+
+@pytest.mark.parametrize("from_settings", [False, True])
+def test_planned_headline_preview_is_read_only(planned_run, from_settings, caplog):
+    settings, plan, page = planned_run
+    settings.dry_run = from_settings
+    original = page.headline
+    flags = [] if from_settings else ["--dry-run"]
+
+    with caplog.at_level("INFO"):
+        assert up.main(["--planned-headline", *flags]) == up.EXIT_OK
+
+    assert page.editor_opens == 1 and page.quit_calls == 1
+    assert page.saves == page.writes == 0 and page.headline == original
+    assert memory.load_profiles() == {}
+    assert "preview" in caplog.text and plan.headline not in caplog.text and original not in caplog.text
+
+
+@pytest.mark.parametrize("persisted_suffix, already_correct", [(".", False), ("  ", False), (".", True)])
+def test_planned_headline_rejects_a_stale_prefix_match_after_reload(planned_run, monkeypatch,
+                                                                  persisted_suffix, already_correct):
+    _, plan, page = planned_run
+    if already_correct:
+        page.headline = plan.headline
+    navigate = page.get
+
+    def get(url: str) -> None:
+        navigate(url)
+        if len(page.navigations) == 2:
+            page.headline = plan.headline + persisted_suffix
+
+    monkeypatch.setattr(page, "get", get)
+
+    assert up.main(["--planned-headline"]) == up.EXIT_FAILED
+
+    assert page.saves == int(not already_correct) and page.editor_opens == 2
+    assert memory.load_profiles() == {}
+
+
+@pytest.mark.parametrize("headline, review", [("", []), (123, []), ("X" * 221, []), ("short", []),
+                                              ("\n" + "X" * 70, []), (None, ["headline: refused."])])
+def test_planned_headline_refuses_unusable_or_flagged_targets_before_browser(planned_run, headline, review):
+    _, plan, page = planned_run
+    if headline is not None:
+        plan.headline = headline
+    plan.review = review
+
+    assert up.main(["--planned-headline"]) == up.EXIT_CONFIG
+
+    assert page.navigations == [] and page.writes == page.saves == page.quit_calls == 0
+    assert memory.load_profiles() == {}
+
+
+def test_planned_headline_does_not_submit_a_mangled_editor(planned_run):
+    _, _, page = planned_run
+    page.mangle = True
+
+    assert up.main(["--planned-headline"]) == up.EXIT_FAILED
+
+    assert page.writes > 0 and page.saves == 0
+    assert memory.load_profiles() == {}
+
+
+def test_planned_headline_does_not_click_save_again_after_an_uncertain_click(planned_run, monkeypatch):
+    _, plan, page = planned_run
+    click = page.click
+
+    def ambiguous_click(kind: str) -> None:
+        click(kind)
+        if kind == "save":
+            raise up.WebDriverException("fixture browser lost the click response")
+
+    monkeypatch.setattr(page, "click", ambiguous_click)
+
+    assert up.main(["--planned-headline"]) == up.EXIT_FAILED
+
+    assert page.saves == 1 and page.headline == plan.headline
+    assert memory.load_profiles() == {}
+
+
+@pytest.mark.parametrize("flag", ["--review", "--if-due", "--score"])
+def test_planned_headline_rejects_other_modes(flag):
+    with pytest.raises(SystemExit) as exc:
+        up.parse_args([flag, "--planned-headline"])
+    assert exc.value.code == 2
+
+
+def test_planned_headline_manual_auth_failure_does_not_open_editor(planned_run, monkeypatch):
+    settings, _, page = planned_run
+    settings.headless = True
+    monkeypatch.setattr(auth, "ensure_logged_in", lambda *args: LoginResult(needs_manual=True))
+
+    assert up.main(["--planned-headline"]) == up.EXIT_LOGIN
+
+    assert page.editor_opens == page.saves == 0 and page.quit_calls == 1
+    assert memory.load_profiles() == {}
+
+
+def test_planned_headline_reports_a_locked_browser(planned_run, monkeypatch):
+    _, _, page = planned_run
+
+    def locked(settings: Settings) -> _FakeProfilePage:
+        raise BrowserProfileLocked("fixture browser is busy")
+
+    monkeypatch.setattr(browser, "create_driver", locked)
+
+    assert up.main(["--planned-headline"]) == up.EXIT_BROWSER_LOCKED
+
+    assert page.navigations == [] and memory.load_profiles() == {}
+
+
+def test_planner_preview_reuses_cache_without_writing_fresh_ats_score(tmp_path: Path) -> None:
+    path = tmp_path / "plan.json"
+    facts = "Backend Engineer with Python, Django and PostgreSQL"
+    path.write_text(json.dumps({"key": profile_plan._key(facts), "plan": {
+        "source": "llm", "headline": facts,
+    }}))
+    original = path.read_bytes()
+
+    plan = profile_plan.build_plan(Profile(resume_text=facts), Settings(), facts=facts, path=path, persist=False)
+
+    assert plan.headline == facts and plan.ats is not None
+    assert path.read_bytes() == original

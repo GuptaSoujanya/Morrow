@@ -5,8 +5,8 @@
     python -m naukri_bot.quota --slots 10 when the next 10 slots free, not the next one
 
 Counts every attempt the ledger marked quota_consumed in the last 24 hours: verified
-applications and questionnaires Naukri had already accepted the click for. The cap is
-DAILY_QUOTA, or Naukri's own 50 when DAILY_QUOTA=0.
+applications and questionnaires Naukri had already accepted the click for. A positive
+DAILY_QUOTA can lower, but never raise, Naukri's account allowance.
 """
 
 import argparse
@@ -22,6 +22,11 @@ from common import ledger as ledger_module
 NAUKRI_ACCOUNT_QUOTA = 50
 
 
+def effective_quota(daily_quota: int) -> int:
+    """Return the rolling click budget after applying any tighter personal ceiling."""
+    return min(daily_quota, NAUKRI_ACCOUNT_QUOTA) if daily_quota > 0 else NAUKRI_ACCOUNT_QUOTA
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--slots", type=int, default=1, help="how many free slots to wait for (default 1)")
@@ -30,7 +35,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     settings = config.load_settings(args.env)
-    cap = settings.daily_quota if settings.daily_quota > 0 else NAUKRI_ACCOUNT_QUOTA
+    cap = effective_quota(settings.daily_quota)
     ledger = ledger_module.open_ledger(settings)
     try:
         used = ledger.quota_used()

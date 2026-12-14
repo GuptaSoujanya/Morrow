@@ -12,7 +12,7 @@ The pipeline, in order:
        from the resume, plus Naukri's recommended feed as one source among many
     5. rank the pool against the resume -- our score, not Naukri's ordering
     6. drop anything already applied to, stale, or below the score floor
-    7. apply one by one, debiting quota only for verified Naukri-native applies,
+    7. apply one by one, debiting quota for Apply clicks accepted by Naukri,
        abandoning any application whose screening questions cannot be answered
        from the user's own stated facts
 
@@ -25,6 +25,7 @@ import random
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set
@@ -40,10 +41,11 @@ from common.models import (
     Settings,
 )
 from common.run import (
-    EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, configure_logging, keep_log,
+    EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log,
     outside_run_window,
 )
 from common.connections import BrowserProfileLocked
+from .quota import effective_quota
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +65,6 @@ SITE_FAILURES_PER_COMPANY = 2
 #: Days a job stays held once its questionnaire stopped at a question nobody has
 #: answered since. Every retry spends a Naukri slot and ends at the same question.
 QUESTION_HOLD_DAYS = 7
-#: Naukri's own per-account allowance, used for the "frees at" estimate when
-#: DAILY_QUOTA=0 leaves the bot without a ceiling of its own.
-NAUKRI_ACCOUNT_QUOTA = 50
 #: New browsers one run may open after its own closed or stopped answering, as the boards' runs may
 #: (sites_bot.platforms).
 MAX_BROWSER_RESTARTS = 2
@@ -98,11 +97,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Rank and report, but never click Apply. Consumes zero quota.",
     )
     parser.add_argument(
+        "--planned-headline-first",
+        action="store_true",
+        help="Verify the planned headline before running native Naukri applications only.",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
         metavar="N",
-        help="Apply to at most N jobs this run (never exceeds remaining quota).",
+        help="Submit at most N applications this run across Naukri and company sites.",
     )
     parser.add_argument(
         "--min-score",
@@ -193,7 +197,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Debug logging.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be non-negative")
+    if args.planned_headline_first:
+        if args.early_access or args.early_access_only:
+            parser.error("--planned-headline-first cannot be combined with --early-access or --early-access-only")
+        if args.llm_backend is not None:
+            parser.error("--planned-headline-first cannot be combined with --llm-backend; configure the shared backend instead")
+    return args
 
 
 def build_overrides(args: argparse.Namespace) -> Dict[str, Any]:
@@ -514,7 +526,7 @@ def _report_plan(
         shortlist.append(scored)
         if key:
             projected[key] = projected.get(key, 0) + 1
-    shown = shortlist if settings.dry_run else shortlist[:max(0, settings.target_applications)]
+    shown = shortlist if settings.dry_run else shortlist[:settings.target_applications]
     logger.info(
         "--- application plan (%d shown, best first; %d eligible, %d omitted by employer cap) ---",
         len(shown), len(selected), len(selected) - len(shortlist),
@@ -554,10 +566,10 @@ def _log_summary(summary: RunSummary, settings: Settings) -> None:
     logger.info("skipped, own employer: %d", summary.own_company)
     logger.info("errors               : %d", summary.errors)
     logger.info(
-        "quota                : %d used before, %d used after (of %s)",
+        "quota                : %d used before, %d used after (of %d)",
         summary.quota_before,
         summary.quota_after,
-        settings.daily_quota if settings.daily_quota > 0 else "no 24h ceiling",
+        effective_quota(settings.daily_quota),
     )
     if summary.skipped_abstained:
         logger.info(
@@ -589,7 +601,7 @@ def _still_unanswered(ledger: Any, settings: Settings) -> Set[str]:
 
 
 def _quota_frees_text(ledger: Any, settings: Settings, slots: int = 1) -> str:
-    cap = settings.daily_quota if settings.daily_quota > 0 else NAUKRI_ACCOUNT_QUOTA
+    cap = effective_quota(settings.daily_quota)
     frees_at = ledger.quota_frees_at(cap, slots)
     if frees_at is None:
         return ""
@@ -627,6 +639,8 @@ def run(
     early_access: bool = False,
     early_access_limit: int = 20,
     early_access_only: bool = False,
+    *,
+    native_only: bool = False,
 ) -> RunSummary:
     """Execute one full morning run. Imports are local so that --help and
     configuration errors do not require Selenium to be installed."""
@@ -651,43 +665,34 @@ def run(
     driver = None
     profile_resume_changed = False
     resume_tab = None  # type: Optional[_ResumeTab]
+    cap = effective_quota(settings.daily_quota)
+    wanted = settings.target_applications
+    site_limit = settings.external_apply_limit
+    company_site_tries = 0
+
+    def total_left() -> bool:
+        return wanted is None or summary.applied + summary.applied_external < wanted
+
+    def sites_left() -> bool:
+        # Employer forms need the model for their own-words and judged answers.
+        return (settings.external_apply and total_left()
+                and (site_limit is None or company_site_tries < site_limit)
+                and not llm.out_of_quota())
 
     try:
         summary.quota_before = ledger.quota_used()
-        if settings.daily_quota > 0:
-            remaining = ledger.quota_remaining(settings.daily_quota)
-            logger.info(
-                "Quota: %d of %d used in the last 24h, %d remaining.",
-                summary.quota_before,
-                settings.daily_quota,
-                remaining,
-            )
-        else:
-            # DAILY_QUOTA=0: no rolling 24h ceiling. Every run goes for its own
-            # limit; Naukri's own server-side cap still ends a run early.
-            remaining = settings.target_applications
-            logger.info(
-                "No 24h ceiling (DAILY_QUOTA=0): this run goes for %d applications "
-                "(%d sent in the last 24h).",
-                settings.target_applications,
-                summary.quota_before,
-            )
-        if remaining <= 0 and not settings.dry_run:
-            if not settings.external_apply or settings.external_apply_limit <= 0:
+        naukri_open = summary.quota_before < cap
+        logger.info("Quota: %d of %d used in the last 24h, %d remaining.",
+                    summary.quota_before, cap, max(0, cap - summary.quota_before))
+        if not naukri_open and not settings.dry_run:
+            if not sites_left():
                 logger.warning("Daily quota already exhausted. Nothing to do today.")
                 summary.quota_after = summary.quota_before
                 return summary
             logger.warning(
-                "Daily quota already exhausted; this run applies on company sites only "
-                "(up to %d).%s", settings.external_apply_limit, _quota_frees_text(ledger, settings),
+                "Daily quota already exhausted; this run applies on company sites only.%s",
+                _quota_frees_text(ledger, settings),
             )
-
-        wanted = settings.target_applications
-        # Never plan more applications than we are allowed to make.
-        budget = min(settings.target_applications, max(remaining, 0))
-        if settings.dry_run:
-            budget = settings.target_applications
-        settings.target_applications = budget
 
         client = llm.build_client(settings)
         if not client.available():
@@ -799,6 +804,10 @@ def run(
             len(ranked),
             coverage * 100,
         )
+        if native_only and not settings.dry_run and not rated:
+            logger.error("No model-ranked jobs. No native applications will be sent.")
+            summary.quota_after = ledger.quota_used()
+            return summary
         if (
             not settings.dry_run
             and settings.min_llm_rank_coverage > 0
@@ -871,23 +880,19 @@ def run(
         )
 
         external_jobs: List[ScoredJob] = []
-        external_history = ledger.external_history()
+        external_history = {} if native_only else ledger.external_history()
         tailoring = settings.tailor_resume and not settings.dry_run
         if tailoring:
             resume_tab = _ResumeTab(driver)
         from sites_bot.accounts import google_login, google_refused_today
 
-        if settings.external_apply and settings.google_email and not settings.dry_run and not google_refused_today(settings):
+        if sites_left() and settings.google_email and not google_refused_today(settings):
             signed_in, how = google_login(driver, settings, timeout_s=GOOGLE_LOGIN_WAIT_S)
             (logger.info if signed_in else logger.warning)(
                 "Google: %s%s", how, "" if signed_in else "; company sites will use email sign-in"
             )
-        company_site_tries = 0
         refused_in_a_row = 0
         base_pdf = None  # type: Optional[Path]
-        # Naukri's limit is not the employers': once Naukri is closed for the
-        # day, company-site postings are still worth applying to.
-        naukri_open = settings.target_applications > 0
         # Ten Accenture postings met the same sign-up wall one after another and
         # used up every company-site try; one meeting per company is enough.
         walled: Set[str] = set()
@@ -896,17 +901,14 @@ def run(
         def site_blocked(key: str) -> bool:
             return bool(key) and (key in walled or site_failures.get(key, 0) >= SITE_FAILURES_PER_COMPANY)
 
-        def sites_left() -> bool:
-            # A company-site form needs the model for its own-words and judged
-            # answers, so once the model is out these postings are worth more
-            # tomorrow than as failures today.
-            return (settings.external_apply
-                    and summary.applied + summary.applied_external < wanted
-                    and company_site_tries < settings.external_apply_limit
-                    and not llm.out_of_quota())
-
         restarts = 0
         for scored in selected:
+            if llm.browser_quota():
+                break
+            if not total_left():
+                logger.info("Reached this run's application limit (%d Naukri, %d company sites).",
+                            summary.applied, summary.applied_external)
+                break
             if not external_module.browser_answers(driver):
                 driver = _new_browser(driver, settings, restarts)
                 if driver is None:
@@ -914,30 +916,12 @@ def run(
                 restarts += 1
                 if tailoring:
                     resume_tab = _ResumeTab(driver)
-            # The requested run limit covers both submission routes. Naukri's
-            # smaller daily allowance can still leave room for company sites.
-            if summary.applied + summary.applied_external >= wanted:
-                logger.info("Reached this run's limit of %d applications (%d Naukri, %d company sites).",
-                            wanted, summary.applied, summary.applied_external)
-                break
-            if naukri_open:
-                closed = ""
-                if summary.applied >= settings.target_applications:
-                    logger.info(
-                        "Reached the target of %d applications.",
-                        settings.target_applications,
-                    )
-                    if summary.applied >= wanted:
-                        break
-                    closed = "Naukri's daily quota is used up"
-                elif settings.daily_quota > 0 and ledger.quota_remaining(settings.daily_quota) <= 0:
-                    closed = "Naukri's daily quota is used up"
-                if closed:
-                    naukri_open = False
-                    if not sites_left():
-                        logger.warning("%s. Stopping cleanly.", closed)
-                        break
-                    logger.warning("%s; going on with company sites only.", closed)
+            if naukri_open and ledger.quota_used() >= cap:
+                naukri_open = False
+                logger.warning("Naukri's daily quota is used up; %s",
+                               "going on with company sites only." if sites_left() else "stopping cleanly.")
+                if not sites_left():
+                    break
             if not naukri_open and not sites_left():
                 if llm.out_of_quota():
                     logger.warning(
@@ -969,9 +953,8 @@ def run(
                     continue
                 company_site_tries += 1
                 logger.info(
-                    "[company site %d of %d] %s @ %s",
+                    "[company-site attempt %d] %s @ %s",
                     company_site_tries,
-                    settings.external_apply_limit,
                     scored.job.title,
                     scored.job.company,
                 )
@@ -990,9 +973,8 @@ def run(
                 result = None  # type: Optional[ApplyResult]
             if result is None:
                 logger.info(
-                    "[%d of %d applied] %s @ %s",
-                    summary.applied,
-                    settings.target_applications,
+                    "[%d submitted so far] %s @ %s",
+                    summary.applied + summary.applied_external,
                     scored.job.title,
                     scored.job.company,
                 )
@@ -1038,7 +1020,8 @@ def run(
                 result, title=scored.job.title or "", company=scored.job.company or "",
                 facts=facts,
             )
-            cold_email.record_contacts(settings, scored.job, scored.job.description or "", "Naukri posting")
+            if not native_only:
+                cold_email.record_contacts(settings, scored.job, scored.job.description or "", "Naukri posting")
             _tally(summary, result)
             logger.info("      -> %s (%s)", result.status, result.detail or "-")
             sent = result.status in (ApplyStatus.APPLIED, ApplyStatus.APPLIED_EXTERNAL)
@@ -1046,19 +1029,21 @@ def run(
                 per_company[company_key] = per_company.get(company_key, 0) + 1
             if (
                 sent
-                and not settings.dry_run
-                and summary.applied < settings.target_applications
-                and summary.applied + summary.applied_external < wanted
+                and total_left()
+                and ((naukri_open and ledger.quota_used() < cap) or sites_left())
             ):
                 _pause_between_applications(settings)
 
-            if result.status in (ApplyStatus.EXTERNAL_SKIPPED, ApplyStatus.EXTERNAL_MANUAL):
+            if not native_only and result.status in (ApplyStatus.EXTERNAL_SKIPPED, ApplyStatus.EXTERNAL_MANUAL):
                 external_jobs.append(scored)
                 _write_external_jobs(
                     [scored], external_history, announce=False
                 )
 
-            if result.status in ApplyStatus.TERMINAL:
+            if result.status == ApplyStatus.SESSION_EXPIRED:
+                logger.warning("Signed out of Naukri. Stopping.")
+                break
+            if result.status == ApplyStatus.QUOTA_EXPIRED:
                 if sites_left():
                     # Naukri's quota is Naukri's alone: an employer's own site does not
                     # share it, so those postings are still worth the rest of the run.
@@ -1322,15 +1307,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.error("Config: %s", problem)
         logger.error("Fix the above in your .env file (see .env.example).")
         return EXIT_CONFIG
-    if not args.ignore_window and not settings.dry_run:
+    if not args.ignore_window and (args.planned_headline_first or not settings.dry_run):
         closed = outside_run_window(settings)
         if closed:
             logger.info("Not applying now: %s. Pass --ignore-window to run anyway.", closed)
             return EXIT_OK
-    keep_log(settings, "naukri")
     from common import assist
 
-    assist.run_pass(settings, write=not settings.dry_run)
+    if args.planned_headline_first:
+        if settings.target_applications == 0:
+            logger.info("Application limit is zero; skipping headline verification and applications.")
+            return EXIT_OK
+        settings = replace(settings, external_apply=False, browser_agent=False)
+    else:
+        keep_log(settings, "naukri")
+        assist.run_pass(settings, write=not settings.dry_run)
 
     try:
         profile = profile_module.load_profile(settings)
@@ -1360,12 +1351,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     try:
+        if args.planned_headline_first:
+            from common.ledger import open_ledger
+            from . import update_profile
+
+            if not settings.dry_run:
+                with open_ledger(settings) as ledger:
+                    if ledger.quota_used() >= effective_quota(settings.daily_quota):
+                        logger.info("Naukri quota is exhausted; skipping headline verification and applications.")
+                        return EXIT_OK
+            profile_args = ["--planned-headline"]
+            if args.env is not None:
+                profile_args.extend(["--env", args.env])
+            if args.headless:
+                profile_args.append("--headless")
+            if settings.dry_run:
+                profile_args.append("--dry-run")
+            if args.verbose:
+                profile_args.append("--verbose")
+            profile_exit = update_profile.main(profile_args)
+            if profile_exit != EXIT_OK:
+                logger.error("Planned headline step failed (exit %d); no applications were attempted.", profile_exit)
+                return profile_exit
+            keep_log(settings, "naukri")
         summary = run(
             settings,
             profile,
             early_access=args.early_access or args.early_access_only,
             early_access_limit=args.early_access_limit,
             early_access_only=args.early_access_only,
+            native_only=args.planned_headline_first,
         )
     except BrowserProfileLocked as exc:
         logger.error("Naukri applications blocked: %s", exc)
@@ -1391,7 +1406,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     summary.finished_at = datetime.now().isoformat(timespec="seconds")
     _log_summary(summary, settings)
-    assist.run_pass(settings, write=not settings.dry_run)
+    from common.llm import browser_quota
+    if browser_quota():
+        return EXIT_QUOTA
+    if not args.planned_headline_first:
+        assist.run_pass(settings, write=not settings.dry_run)
     from common import report
 
     report.update_quietly(settings)

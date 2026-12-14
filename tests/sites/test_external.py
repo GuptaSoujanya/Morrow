@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -706,18 +707,19 @@ def test_a_required_question_without_an_answer_stops_short_of_submitting(tmp_pat
     assert "First Name *" in result.filled
 
 
-def test_the_site_reporting_an_error_after_submit_is_not_counted_and_stays_open(tmp_path):
+@pytest.mark.parametrize("reason", ["invalid", "required"])
+def test_the_site_reporting_an_error_after_submit_is_not_counted_and_stays_open(tmp_path, reason: str) -> None:
     page = _Page(GREENHOUSE, fields=_form())
 
     def rejected():
-        page.errors = [SimpleNamespace(text="Phone number is invalid", is_displayed=lambda: True)]
+        page.errors = [_Button(f"Phone number is {reason}")]
 
     page.buttons = [_Button("Submit application", rejected, kind="submit")]
 
     result = ext.apply_here(_browser(page), JOB, PROFILE, _Engine(), _settings(), _resume(tmp_path), dry_run=False)
 
     assert result.status == ApplyStatus.EXTERNAL_MANUAL
-    assert result.detail == "the site turned the Submit click down: the site reported: Phone number is invalid"
+    assert result.detail == f"the site turned the Submit click down: the site reported: Phone number is {reason}"
     assert result.to_apply_result(JOB).status == ApplyStatus.EXTERNAL_MANUAL
     assert ext.retryable({"site": GREENHOUSE, "why": result.detail})
     assert browser_agent.should_take_over(_settings(browser_agent=True), result)
@@ -1672,7 +1674,7 @@ def test_yc_replaced_upload_with_ambiguous_identity_is_left_for_review(tmp_path)
     assert all(not item.value for item in page.fields)
 
 
-def test_yc_application_is_filled_but_hcaptcha_still_prevents_submission(tmp_path):
+def test_yc_hcaptcha_prevents_input_upload_and_submission(tmp_path):
     page = _confirming_page()
     page.url = "https://www.ycombinator.com/companies/mixrank/jobs/123"
     page.challenges = [SimpleNamespace(is_displayed=lambda: True)]
@@ -1681,8 +1683,7 @@ def test_yc_application_is_filled_but_hcaptcha_still_prevents_submission(tmp_pat
 
     assert result.status == ApplyStatus.EXTERNAL_MANUAL
     assert result.missing == ["captcha (a check only a person may answer)"]
-    assert _by_name(page, "first_name").value == "Jane"
-    assert _by_name(page, "resume").value
+    assert all(not item.value and not item.checked for item in page.fields)
     assert page.buttons[0].clicks == 0
 
 
@@ -1924,7 +1925,7 @@ def test_google_refusing_the_browser_stops_at_once_and_for_the_day(tmp_path):
     assert acc.google_refused_today(settings)
 
 
-def test_a_form_with_an_image_text_check_is_never_submitted(tmp_path):
+def test_a_form_with_an_image_text_check_is_never_filled(tmp_path):
     page = _confirming_page()
     page.fields.append(_Control("text", "Type below image text", name="captcha_text"))
 
@@ -1933,7 +1934,154 @@ def test_a_form_with_an_image_text_check_is_never_submitted(tmp_path):
     assert result.status == ApplyStatus.EXTERNAL_MANUAL
     assert "Type below image text (a check only a person may answer)" in result.missing
     assert page.buttons[0].clicks == 0
-    assert _by_name(page, "captcha_text").value == ""
+    assert all(not item.value and not item.checked for item in page.fields)
+
+
+@pytest.mark.parametrize("after_apply", [False, True])
+def test_human_verification_prevents_the_next_apply_click(tmp_path, after_apply: bool) -> None:
+    blocked_button = _Button("Apply manually")
+    page = _Page(GREENHOUSE, buttons=[blocked_button], body="Verify you are human")
+
+    def show_gate() -> None:
+        page.buttons = [blocked_button]
+        page.body = "Verify you are human"
+
+    first_button = _Button("Apply", show_gate)
+    if after_apply:
+        page.buttons = [first_button]
+        page.body = "Apply for Acme"
+    settings = _settings(data_dir=str(tmp_path), screenshot_dir=str(tmp_path))
+
+    result = ext.apply_here(_browser(page), JOB, PROFILE, _Engine(), settings, None, dry_run=False)
+
+    assert first_button.clicks == int(after_apply)
+    assert blocked_button.clicks == 0
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "a check only a person" in result.detail
+
+
+def test_next_page_human_verification_prevents_filling_the_new_form(tmp_path):
+    page = _Page(GREENHOUSE, fields=_form()[:2])
+    gated_fields = _form()
+    submit = _Button("Submit application", kind="submit")
+
+    def show_gate() -> None:
+        page.fields = gated_fields
+        page.buttons = [submit]
+        page.body = "Verify you are human"
+
+    step = _Button("Next", show_gate)
+    page.buttons = [step]
+    settings = _settings(data_dir=str(tmp_path), screenshot_dir=str(tmp_path))
+
+    result = ext.apply_here(_browser(page), JOB, PROFILE, _Engine(), settings, _resume(tmp_path), dry_run=False)
+
+    assert step.clicks == 1
+    assert all(not item.value and not item.checked for item in gated_fields)
+    assert submit.clicks == 0
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "a check only a person" in result.detail
+
+
+def test_human_verification_after_submit_is_persisted_as_uncertain(tmp_path, monkeypatch):
+    from sites_bot import application_brain
+
+    monkeypatch.setattr(browser_agent, "finish_application",
+                        lambda *_: pytest.fail("Human verification must not start the browser agent"))
+    page = _Page(GREENHOUSE, fields=_form()[:2])
+
+    def show_gate() -> None:
+        page.body = "Verify you are human"
+        page.errors = [_Button("Email is required. Verify you are human.")]
+
+    submit = _Button("Submit application", show_gate, kind="submit")
+    page.buttons = [submit]
+    driver = _browser(page)
+    settings = _settings(data_dir=str(tmp_path), screenshot_dir=str(tmp_path), browser_agent=True)
+
+    result = ext.apply_here(driver, JOB, PROFILE, _Engine(), settings, None, dry_run=False)
+    result = browser_agent.take_over(driver, JOB, PROFILE, settings, None, False, result)
+
+    assert submit.clicks == 1
+    assert result.status == ApplyStatus.ERROR
+    assert "a check only a person" in result.detail
+    assert application_brain.blocked(replace(settings), JOB) == "uncertain"
+    ext.record_company_site(settings, JOB, result)
+    [entry] = ext.pending_company_sites(settings)
+    assert not ext.retryable(entry, agent=True)
+
+
+def test_delivered_submit_with_lost_response_is_not_replayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sites_bot import application_brain
+
+    monkeypatch.setattr(browser_agent, "finish_application",
+                        lambda *_: pytest.fail("An ambiguous Submit must not start the browser agent"))
+
+    def lose_response() -> None:
+        if submit.clicks == 1:
+            raise TimeoutException("Submit was delivered but the browser response was lost")
+
+    submit = _Button("Submit application", lose_response, kind="submit")
+    driver = _browser(_Page(GREENHOUSE, fields=_form()[:2], buttons=[submit]))
+    settings = _settings(data_dir=str(tmp_path), browser_agent=True)
+
+    result = ext.apply_here(driver, JOB, PROFILE, _Engine(), settings, None, dry_run=False)
+    result = browser_agent.take_over(driver, JOB, PROFILE, settings, None, False, result)
+
+    assert submit.clicks == 1
+    assert result.status == ApplyStatus.ERROR
+    assert not ext.retryable({"site": result.url, "why": result.detail}, agent=True)
+    assert application_brain.blocked(replace(settings), JOB) == "uncertain"
+
+
+@pytest.mark.parametrize("alert, clear_form", [
+    ("Confirmation email could not be delivered: invalid address", False),
+    ("An unknown field error occurred: invalid request", False),
+    ("Phone number is invalid", True),
+])
+def test_ambiguous_post_submit_alert_never_allows_another_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alert: str, clear_form: bool,
+) -> None:
+    from sites_bot import application_brain
+
+    monkeypatch.setattr(browser_agent, "finish_application",
+                        lambda *_: pytest.fail("An ambiguous alert must not start the browser agent"))
+    page = _Page(GREENHOUSE, fields=_form()[:5])
+
+    def delivered() -> None:
+        page.errors = [_Button(alert)]
+        if clear_form:
+            page.fields = []
+
+    submit = _Button("Submit application", delivered, kind="submit")
+    page.buttons = [submit]
+    driver = _browser(page)
+    settings = _settings(data_dir=str(tmp_path), browser_agent=True)
+
+    result = ext.apply_here(driver, JOB, PROFILE, _Engine(), settings, None, dry_run=False)
+    result = browser_agent.take_over(driver, JOB, PROFILE, settings, None, False, result)
+
+    assert submit.clicks == 1
+    assert result.status == ApplyStatus.ERROR
+    assert alert in result.detail
+    assert not ext.retryable({"site": result.url, "why": result.detail}, agent=True)
+    assert application_brain.blocked(replace(settings), JOB) == "uncertain"
+
+
+@pytest.mark.parametrize("agent_enabled", [False, True])
+@pytest.mark.parametrize("reason", ["Human verification required", "a check only a person may answer", "Submit was clicked"])
+def test_retry_override_does_not_clear_human_verification_or_submit_uncertainty(agent_enabled: bool, reason: str) -> None:
+    assert not ext.retryable({"site": GREENHOUSE, "why": f"{reason}; ERR_ACCESS_DENIED"}, agent=agent_enabled)
+
+
+def test_an_explicit_human_verification_result_never_starts_takeover(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(browser_agent, "finish_application",
+                        lambda *_: pytest.fail("Human verification must not start the browser agent"))
+    settings = _settings(data_dir=str(tmp_path), browser_agent=True)
+    driver = _browser(_Page(GREENHOUSE))
+    stop = ext.ExternalResult(ApplyStatus.EXTERNAL_MANUAL, GREENHOUSE, detail="Human verification required")
+
+    assert browser_agent.take_over(driver, JOB, PROFILE, settings, None, False, stop) is stop
 
 
 def test_a_recaptcha_on_the_page_stops_the_submit(tmp_path):
@@ -2430,6 +2578,36 @@ def test_a_sign_up_that_emails_a_code_is_named_and_never_typed_into(tmp_path):
     assert page.fields[0].value == ""
 
 
+@pytest.mark.parametrize("wall", ["password form", "sign-in control", "after Next"])
+def test_native_saved_session_leaves_required_interactive_sign_in_to_a_person(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wall: str,
+) -> None:
+    monkeypatch.setattr(acc, "sign_in", lambda *args: pytest.fail("interactive sign-in attempted"))
+    monkeypatch.setattr(ext, "find_form_with_help", lambda *args: pytest.fail("page brain was used"))
+    monkeypatch.setattr(ext.browser_agent, "finish_application", lambda *args: pytest.fail("agent took over"))
+    account = _workday_wall()
+    page = account if wall == "password form" else _Page(WORKDAY, buttons=[_Button("Sign in")])
+    if wall == "after Next":
+        page.fields = _form()
+
+        def show_account() -> None:
+            page.fields, page.buttons = account.fields, account.buttons
+
+        page.buttons = [_Button("Next", show_account)]
+    driver = _browser(page)
+    resume = _resume(tmp_path)
+    settings = _settings(data_dir=tmp_path, session_only=True, browser_agent=True, browser_agent_limit=10)
+
+    result = ext.apply_here(driver, JOB, PROFILE, _Engine(), settings, resume, False)
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "requires interactive sign-in or registration" in result.detail
+    assert all(not item.value for item in page.fields)
+    assert not ext.retryable({"site": result.url, "why": result.detail}, agent=True)
+    assert not ext.browser_agent.should_take_over(settings, result)
+    assert ext.browser_agent.take_over(driver, JOB, PROFILE, settings, resume, False, result) is result
+
+
 # ---------------------------------------------------------------------------
 # After Submit: the page brain reads a confirmation the site words its own way
 # ---------------------------------------------------------------------------
@@ -2865,6 +3043,66 @@ def _code_form():
         _Control("text", "Email *", required=True, name="email"),
         _Control("text", "Verification code *", required=True, name="code"),
     ]
+
+
+@pytest.mark.parametrize("label,name,autocomplete,body,button", [
+    ("Verification code *", "code", "", "Apply for Acme", "Submit"),
+    ("Passcode", "response", "section-verify one-time-code", "Apply for Acme", "Submit"),
+    ("PIN", "otp_digit_1", "", "Apply for Acme", "Submit"),
+    ("", "", "", "Enter the 6-digit code we sent to your phone.", "Verify"),
+    ("Code", "response", "", "We sent a verification code to your email. Enter the code below.", "Continue"),
+])
+def test_native_application_hands_off_code_before_using_inbox_or_touching_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str, name: str,
+    autocomplete: str, body: str, button: str,
+) -> None:
+    from sites_bot import inbox
+
+    monkeypatch.setattr(inbox, "verification", lambda *args, **kwargs: pytest.fail("inbox was read"))
+    monkeypatch.setattr(ext.browser_agent, "finish_application", lambda *args: pytest.fail("agent took over"))
+    page = _Page(GREENHOUSE, fields=_form(), buttons=[_Button(button)], body=body)
+    if label:
+        class Code(_Control):
+            def as_dict(self) -> dict[str, str | bool | list[str] | _Control]:
+                return {**super().as_dict(), "html_autocomplete": autocomplete}
+
+        page.fields.append(Code("number", label, name=name))
+    driver = _browser(page)
+    resume = _resume(tmp_path)
+    settings = _settings(data_dir=tmp_path, screenshot_dir=tmp_path, browser_agent=True, browser_agent_limit=10)
+
+    result = ext.apply_here(driver, JOB, PROFILE, _Engine(), settings, resume, False)
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "a check only a person" in result.detail
+    assert not result.filled
+    assert all(not item.value and not item.checked for item in page.fields)
+    assert page.buttons[0].clicks == 0
+    assert not ext.retryable({"site": result.url, "why": result.detail}, agent=True)
+    assert not ext.browser_agent.should_take_over(settings, result)
+    assert ext.browser_agent.take_over(driver, JOB, PROFILE, settings, resume, False, result) is result
+
+
+def test_native_saved_session_still_fills_an_ordinary_numeric_code_with_otp_faq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sites_bot import inbox
+
+    monkeypatch.setattr(inbox, "verification", lambda *args, **kwargs: pytest.fail("inbox was read"))
+    monkeypatch.setattr(acc, "sign_in", lambda *args: pytest.fail("interactive sign-in attempted"))
+    question = "Enter the code from the job posting"
+    page = _Page(GREENHOUSE, fields=_form(), body="FAQ: How do I sign in? Enter the one-time code when prompted.")
+    page.fields.append(_Control("number", question, required=True, name="job_code"))
+    page.buttons = [_Button("Sign in"), _Button("Submit", kind="submit")]
+    settings = _settings(data_dir=tmp_path, session_only=True)
+
+    resume = _resume(tmp_path)
+    result = ext.apply_here(_browser(page), JOB, PROFILE, _Engine({**ANSWERS, question: "123456"}),
+                            settings, resume, True)
+
+    assert result.status == ext.DRY_RUN
+    assert _by_name(page, "job_code").value == "123456"
+    assert _by_name(page, "resume").value == str(resume)
 
 
 def test_a_code_the_site_emailed_is_read_from_gmail_and_typed_in(tmp_path, monkeypatch):

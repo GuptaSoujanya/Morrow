@@ -11,6 +11,7 @@ there is one saved session, one .env and one set of selectors to maintain.
     python3 -m naukri_bot.update_profile             # toggle the dot once, now
     python3 -m naukri_bot.update_profile --if-due    # only when a daily slot is due
     python3 -m naukri_bot.update_profile --review    # toggle, then the Playwright agent checks the whole profile
+    python3 -m naukri_bot.update_profile --planned-headline
 
 --review hands the signed-in browser to the same Playwright browser agent the
 job boards use (sites_bot.platforms.update_profile): it compares the profile with
@@ -55,7 +56,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from common import report as report_module
 from common import resume as resume_module
 from common.browser import human_pause, safe_get
-from common.run import EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, configure_logging, keep_log, send_alert
+from common.llm import browser_quota
+from common.run import EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log, send_alert
 from common.connections import BrowserProfileLocked
 from common.models import LoginResult, Settings
 from common import paths
@@ -339,15 +341,7 @@ def _shown_headline(driver: Any) -> str:
     return _normalise(card.text) if card is not None else ""
 
 
-def update_resume_headline(driver: Any, dry_run: bool = False) -> HeadlineUpdate:
-    """Toggle the trailing dot on the resume headline and verify the save.
-
-    With dry_run the editor is opened and read and the Save button is located,
-    then the page is reloaded without saving: enough to prove every selector
-    still matches Naukri's markup without changing the profile.
-    """
-    if not safe_get(driver, PROFILE_URL):
-        raise ProfileUpdateError("could not open the profile page")
+def _open_headline_editor(driver: Any) -> Any:
     _wait(
         driver,
         lambda d: _visible_element(d, By.CSS_SELECTOR, _HEADLINE_CARD),
@@ -363,12 +357,24 @@ def update_resume_headline(driver: Any, dry_run: bool = False) -> HeadlineUpdate
     _scroll_to(driver, edit)
     _click(driver, edit)
 
-    editor = _wait(
+    return _wait(
         driver,
         lambda d: _visible_element(d, By.CSS_SELECTOR, _EDITOR),
         15,
         "the headline editor",
     )
+
+
+def update_resume_headline(driver: Any, dry_run: bool = False) -> HeadlineUpdate:
+    """Toggle the trailing dot on the resume headline and verify the save.
+
+    With dry_run the editor is opened and read and the Save button is located,
+    then the page is reloaded without saving: enough to prove every selector
+    still matches Naukri's markup without changing the profile.
+    """
+    if not safe_get(driver, PROFILE_URL):
+        raise ProfileUpdateError("could not open the profile page")
+    editor = _open_headline_editor(driver)
     current = _editor_value(editor)
     if not current.strip():
         raise ProfileUpdateError("the resume headline is empty; set one by hand first")
@@ -431,6 +437,34 @@ def update_resume_headline(driver: Any, dry_run: bool = False) -> HeadlineUpdate
     return HeadlineUpdate(before=current, after=new_value, saved=True)
 
 
+def _apply_planned_headline(driver: Any, target: str, dry_run: bool) -> HeadlineUpdate:
+    if not safe_get(driver, PROFILE_URL):
+        raise ProfileUpdateError("could not open the profile page")
+    editor = _open_headline_editor(driver)
+    current = _editor_value(editor)
+    if dry_run:
+        return HeadlineUpdate(current, target, saved=False)
+
+    changed = current != target
+    if changed:
+        save = _wait(driver, lambda d: _visible_element(d, By.XPATH, _SAVE_BUTTON), 5, "the Save button")
+        _write_editor(driver, editor, target)
+        _scroll_to(driver, save)
+        if _editor_value(editor) != target:
+            raise ProfileUpdateError("the headline editor did not hold the exact target; nothing was saved")
+        # An ambiguous click failure must not fall back to a second click.
+        save.click()
+        _wait(driver, lambda d: _visible_element(d, By.CSS_SELECTOR, _EDITOR) is None,
+              15, "the editor to close after Save")
+        human_pause(2.0, 4.0)
+
+    if not safe_get(driver, PROFILE_URL):
+        raise ProfileUpdateError("could not reload the profile page to verify the headline")
+    if _editor_value(_open_headline_editor(driver)) != target:
+        raise ProfileUpdateError("the reopened headline editor did not match the exact target")
+    return HeadlineUpdate(current, target, saved=changed)
+
+
 def _screenshot(driver: Any, settings: Settings) -> None:
     directory = Path(settings.screenshot_dir or paths.user("screenshots"))
     try:
@@ -446,7 +480,7 @@ def _screenshot(driver: Any, settings: Settings) -> None:
         )
 
 
-def with_session(settings: Settings, work: Callable[[Any], Any]) -> Any:
+def with_session(settings: Settings, work: Callable[[Any], Any], *, capture_failure: bool = True) -> Any:
     """Verified login, then `work(driver)`; a screenshot if it fails, browser closed."""
     from . import auth
     from common import browser
@@ -467,7 +501,8 @@ def with_session(settings: Settings, work: Callable[[Any], Any]) -> Any:
             if auth.wait_for_manual_login(driver, MANUAL_LOGIN_TIMEOUT_S):
                 login_result = LoginResult(ok=True, reason="manual", needs_manual=False)
             else:
-                _screenshot(driver, settings)
+                if capture_failure:
+                    _screenshot(driver, settings)
                 raise _NeedsHuman(
                     "%s; nobody finished the sign-in within %d minutes"
                     % (login_result.reason, MANUAL_LOGIN_TIMEOUT_S // 60)
@@ -482,7 +517,8 @@ def with_session(settings: Settings, work: Callable[[Any], Any]) -> Any:
         try:
             return work(driver)
         except Exception:
-            _screenshot(driver, settings)
+            if capture_failure:
+                _screenshot(driver, settings)
             raise
     finally:
         try:
@@ -589,14 +625,74 @@ def _resume_to_upload(settings: Settings, state_path: Path, dry_run: bool) -> Op
 # ---------------------------------------------------------------------------
 
 
-def _remember_profile() -> None:
+def _remember_profile(notes: str = "headline re-saved", *, saved: bool = True) -> None:
     """Track the update in user/memory/profiles.json with the profile link."""
     from common import memory
 
     try:
-        memory.record_profile("naukri", memory.PROFILE_UPDATED, PROFILE_URL, "headline re-saved")
+        action = memory.PROFILE_UPDATED if saved else "verified"
+        memory.record_profile("naukri", action, PROFILE_URL, notes)
     except OSError as exc:
         logger.warning("Could not note the profile in user/memory (%s)", exc)
+
+
+def _run_planned_headline(settings: Settings, dry_run: bool) -> int:
+    from common import llm, profile, profile_plan
+
+    if not dry_run:
+        keep_log(settings, "profile-update")
+    # Planner feedback and provider diagnostics can contain facts or generated text.
+    private_loggers = (profile_plan.logger, llm.logger)
+    previous = [log.disabled for log in private_loggers]
+    try:
+        for log in private_loggers:
+            log.disabled = True
+        plan = profile_plan.build_plan(profile.load_profile(settings), settings, persist=not dry_run)
+        target = plan.headline
+        if (not isinstance(target, str) or not target.isprintable() or target != target.strip()
+                or not profile_plan.HEADLINE_MIN_CHARS <= len(target) <= profile_plan.HEADLINE_CHARS):
+            logger.error("The planned resume headline is missing or unusable.")
+            return EXIT_CONFIG
+        if any(note.casefold().startswith("headline:") for note in [*plan.review, *profile_plan.quality_report(plan)]):
+            logger.error("The planned resume headline did not pass review.")
+            return EXIT_CONFIG
+    except KeyboardInterrupt:
+        logger.warning("Interrupted while planning the resume headline.")
+        return EXIT_FAILED
+    except Exception as exc:
+        logger.error("Could not obtain a usable resume headline plan (%s).", type(exc).__name__)
+        return EXIT_CONFIG
+    finally:
+        for log, disabled in zip(private_loggers, previous):
+            log.disabled = disabled
+
+    try:
+        result = with_session(settings, lambda driver: _apply_planned_headline(driver, target, dry_run),
+                              capture_failure=not dry_run)
+    except BrowserProfileLocked:
+        logger.error("Naukri's browser profile is locked; close the other session and try again.")
+        return EXIT_BROWSER_LOCKED
+    except (_NeedsHuman, _LoginUnavailable):
+        logger.error("Naukri sign-in could not be verified. Sign in through Connections and try again.")
+        return EXIT_LOGIN
+    except ProfileUpdateError as exc:
+        logger.error("Planned headline not verified: %s", exc)
+        return EXIT_FAILED
+    except KeyboardInterrupt:
+        logger.warning("Interrupted; the planned headline was not verified.")
+        return EXIT_FAILED
+    except Exception as exc:
+        logger.error("Could not verify the planned resume headline (%s).", type(exc).__name__)
+        return EXIT_FAILED
+
+    if dry_run:
+        logger.info("Dry-run preview: resume headline %s; nothing was saved.",
+                    "already matches the plan" if result.before == result.after else "would be replaced")
+    else:
+        notes = "resume headline verified exactly after reload"
+        _remember_profile(notes, saved=result.saved)
+        logger.info("%s (%s).", notes.capitalize(), "saved" if result.saved else "already correct; no save")
+    return EXIT_OK
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -612,7 +708,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Log in, open the headline editor and read it, then reload without "
-            "saving. Ignores DRY_RUN in .env, which only concerns applications."
+            "saving. Only --planned-headline also honors DRY_RUN in .env."
         ),
     )
     parser.add_argument(
@@ -641,6 +737,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--planned-headline",
+        action="store_true",
+        help="Save and verify only the resume headline from your profile plan. Honors DRY_RUN in .env.",
+    )
+    parser.add_argument(
         "--headless",
         action="store_true",
         help="Run the browser headless. Login is more likely to be challenged.",
@@ -657,7 +758,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Debug logging.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.planned_headline and (args.review or args.if_due or args.score):
+        parser.error("--planned-headline cannot be combined with --review, --if-due or --score")
+    return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -681,6 +785,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.error("Config: %s", problem)
         logger.error("Fix the above in your .env file (see .env.example).")
         return EXIT_CONFIG
+
+    if args.planned_headline:
+        return _run_planned_headline(settings, dry_run=args.dry_run or settings.dry_run)
 
     if args.score:
         return score_profile(settings)
@@ -774,6 +881,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             send_alert(settings, "Naukri resume upload failed: %s" % result.resume_error)
             return EXIT_FAILED
         if result.review_error:
+            if browser_quota():
+                return EXIT_QUOTA
             send_alert(settings, "Naukri profile review failed: %s" % result.review_error)
             return EXIT_FAILED
         return EXIT_OK

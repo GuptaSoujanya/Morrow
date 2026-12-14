@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from naukri_bot import apply as apply_module
 from naukri_bot import auth, cli, ranking, sources
 from common import browser, llm
+from common.ledger import Ledger
+from sites_bot import external as external_module
 from common.models import (
     ApplyResult,
     ApplyStatus,
@@ -98,8 +100,10 @@ def fake_naukri(monkeypatch, tmp_path):
         lambda driver, settings: LoginResult(ok=True, reason="session_reused"),
     )
     monkeypatch.setattr(sources, "collect_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(apply_module, "apply_button_kind", lambda *a: pytest.fail("unexpected job probe"))
+    monkeypatch.setattr(external_module, "apply_on_company_site", lambda *a: pytest.fail("unexpected employer attempt"))
 
-    def _install(queue, script):
+    def _install(queue, script, *, accepted_abstentions=()):
         """`script` maps job_id -> ApplyStatus; anything unlisted applies cleanly."""
         monkeypatch.setattr(sources, "collect_candidates",
                             lambda *a, **k: [s.job for s in queue])
@@ -107,7 +111,10 @@ def fake_naukri(monkeypatch, tmp_path):
 
         def _apply(driver, job, profile, engine, settings):
             attempted.append(job.job_id)
-            return _result(job, script.get(job.job_id, ApplyStatus.APPLIED))
+            result = _result(job, script.get(job.job_id, ApplyStatus.APPLIED))
+            if job.job_id in accepted_abstentions:
+                result.quota_consumed = True
+            return result
 
         monkeypatch.setattr(apply_module, "apply_to_job", _apply)
 
@@ -191,7 +198,8 @@ def test_the_loop_works_down_the_queue_in_score_order(fake_naukri, tmp_path):
     assert attempted[0] == "j00", "did not start with the highest score"
 
 
-def test_below_min_score_is_never_applied_to(fake_naukri, tmp_path):
+@pytest.mark.parametrize("target", [50, None])
+def test_below_min_score_is_never_applied_to(fake_naukri, tmp_path, target):
     """A short run is preferable to an irrelevant application under the user's name.
 
     min_score is now the single quality bar; there is no second floor.
@@ -201,19 +209,19 @@ def test_below_min_score_is_never_applied_to(fake_naukri, tmp_path):
     junk = [_scored(30.0, 1, "junk%02d" % i) for i in range(50)]
     install(good + junk, {})
 
-    summary = _run(tmp_path, _settings(target_applications=50))
+    summary = _run(tmp_path, _settings(target_applications=target))
 
     assert summary.applied == 5, "run should end short rather than pad the count"
-    assert not any(jid.startswith("junk") for jid in attempted)
+    assert attempted == ["ok%02d" % i for i in range(5)]
 
 
-def test_terminal_status_stops_the_run_immediately(fake_naukri, tmp_path):
+def test_session_expiration_stops_the_run_even_with_company_sites_enabled(fake_naukri, tmp_path):
     """A signed-out session must not keep opening job pages."""
     install, attempted = fake_naukri
     queue = [_scored(80.0, 1, "j%02d" % i) for i in range(30)]
     install(queue, {"j03": ApplyStatus.SESSION_EXPIRED})
 
-    summary = _run(tmp_path, _settings(target_applications=50))
+    summary = _run(tmp_path, _settings(target_applications=50, external_apply=True))
 
     assert summary.applied == 3
     assert len(attempted) == 4, "loop continued past a terminal status"
@@ -468,7 +476,8 @@ def test_native_and_company_site_submissions_share_the_run_limit(fake_naukri, tm
         return ExternalResult(status=ApplyStatus.APPLIED_EXTERNAL, url=job.url, detail="Application confirmed")
 
     monkeypatch.setattr(external_module, "apply_on_company_site", on_site)
-    summary = _run(tmp_path, _settings(target_applications=3, external_apply=True, external_apply_limit=10))
+    overrides = cli.build_overrides(cli.parse_args(["--limit", "3"]))
+    summary = _run(tmp_path, _settings(external_apply=True, external_apply_limit=10, **overrides))
 
     assert attempted == ["j00", "j01", "j02"], "the next job must not open once both routes fill the target"
     assert sites == ["j00", "j02"]
@@ -479,7 +488,6 @@ def test_native_and_company_site_submissions_share_the_run_limit(fake_naukri, tm
 def test_company_sites_fill_only_the_remaining_run_budget_after_native_quota(
         fake_naukri, tmp_path, monkeypatch, quota_used):
     """The native quota can expire during the run or already be exhausted."""
-    from common.ledger import Ledger
     from sites_bot import external as external_module
     from sites_bot.external import ExternalResult
 
@@ -498,14 +506,85 @@ def test_company_sites_fill_only_the_remaining_run_budget_after_native_quota(
         return ExternalResult(status=ApplyStatus.APPLIED_EXTERNAL, url=job.url, detail="Application confirmed")
 
     monkeypatch.setattr(external_module, "apply_on_company_site", on_site)
-    summary = _run(tmp_path, _settings(daily_quota=3, target_applications=3,
-                                     external_apply=True, external_apply_limit=10))
+    settings = _settings(daily_quota=3, target_applications=3, external_apply=True, external_apply_limit=10)
+    summary = _run(tmp_path, settings)
 
     assert attempted == (["j00"] if quota_used == 2 else [])
     assert sites == (["j01", "j02"] if quota_used == 2 else ["j00", "j01", "j02"])
     assert summary.applied == 3 - quota_used
     assert summary.applied + summary.applied_external == 3
     assert summary.quota_after == 3, "company-site submissions must not consume Naukri's native quota"
+    assert settings.target_applications == 3, "native quota must not rewrite the personal cap"
+
+
+@pytest.mark.parametrize("daily_quota,used,target", [(0, 49, None), (0, 50, None), (80, 49, 5), (80, 50, 5)])
+def test_provider_click_budget_counts_accepted_abstentions_and_stops_native_apply(
+        fake_naukri, tmp_path, daily_quota, used, target):
+    install, attempted = fake_naukri
+    with Ledger(str(tmp_path / "test.db")) as ledger:
+        for i in range(used):
+            ledger.record_attempt(_result(_scored(80, 1, f"earlier-{i}").job, ApplyStatus.APPLIED))
+    install([_scored(90, 1, "question"), _scored(80, 1, "native")],
+            {"question": ApplyStatus.ABSTAINED}, accepted_abstentions={"question"})
+
+    summary = _run(tmp_path, _settings(daily_quota=daily_quota, target_applications=target, external_apply=False))
+
+    assert attempted == (["question"] if used == 49 else [])
+    assert (summary.applied, summary.quota_before, summary.quota_after) == (0, used, 50)
+
+
+@pytest.mark.parametrize("limit,sites_expected", [
+    (None, ["manual", "first", "last"]), (2, ["manual", "first"]), (0, []),
+])
+def test_after_native_quota_only_clear_eligible_employer_forms_spend_attempts(
+        fake_naukri, tmp_path, monkeypatch, limit, sites_expected):
+    install, attempted = fake_naukri
+    with Ledger(str(tmp_path / "test.db")) as ledger:
+        unconfirmed = _result(_scored(84, 1, "uncertain").job, ApplyStatus.ERROR)
+        unconfirmed.detail = "employer | Submit was clicked but no confirmation within 30 seconds"
+        ledger.record_attempt(unconfirmed)
+    queue = [_scored(90 - i, 1, jid) for i, jid in enumerate(
+        ["native", "another-native", "unknown", "uncertain", "manual", "first", "last"])]
+    install(queue + [_scored(30, 1, "below-floor")], {})
+    kinds = {"another-native": "native", "unknown": "", "manual": "external",
+             "first": "external", "last": "external"}
+    monkeypatch.setattr(apply_module, "apply_button_kind", lambda driver, job: kinds[job.job_id])
+    sites = []
+
+    def on_site(driver, job, profile, engine, settings, pdf):
+        sites.append(job.job_id)
+        status = ApplyStatus.EXTERNAL_MANUAL if job.job_id == "manual" else ApplyStatus.APPLIED_EXTERNAL
+        return external_module.ExternalResult(status=status, url=job.url)
+
+    monkeypatch.setattr(external_module, "apply_on_company_site", on_site)
+    summary = _run(tmp_path, _settings(daily_quota=1, target_applications=None,
+                                     external_apply=True, external_apply_limit=limit))
+
+    assert attempted == ["native"]
+    assert sites == sites_expected
+    assert summary.quota_after == 1
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cli_zero_limit_never_submits_on_either_route(fake_naukri, tmp_path, dry_run):
+    install, attempted = fake_naukri
+    install([_scored(90, 1, "native"), _scored(80, 1, "external")],
+            {"external": ApplyStatus.EXTERNAL_SKIPPED})
+    args = ["--limit", "0"] + (["--dry-run"] if dry_run else [])
+
+    summary = _run(tmp_path, _settings(external_apply=True, external_apply_limit=None,
+                                     **cli.build_overrides(cli.parse_args(args))))
+
+    assert attempted == []
+    assert summary.attempted == summary.quota_after == 0
+    if dry_run:
+        assert summary.eligible == 2
+
+
+def test_cli_negative_limit_is_rejected():
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["--limit", "-1"])
+    assert exc.value.code == 2
 
 
 def test_a_used_up_naukri_quota_stops_the_run_when_company_sites_are_off(fake_naukri, tmp_path):

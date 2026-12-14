@@ -43,6 +43,25 @@ def test_whole_words_only(title):
     assert ranking.excluded_title(title, Settings()) is None
 
 
+_INTERNSHIP_TITLE = "AI Enablement Fellow (Forward Deployed Engineer) (Internship)"
+
+
+@pytest.mark.parametrize("title,exclude_titles,expected", [
+    (_INTERNSHIP_TITLE, ["Intern"], "Intern"),
+    ("Backend Engineering (INTERNSHIP)", ["iNtErN"], "iNtErN"),
+    ("Software Engineering Intern", ["Intern"], "Intern"),
+    ("Internal Tools Engineer", ["Intern"], None),
+    ("International Operations Engineer", ["Intern"], None),
+    ("Internet Infrastructure Engineer", ["Intern"], None),
+    (_INTERNSHIP_TITLE, [], None),
+    (_INTERNSHIP_TITLE, ["Manager"], None),
+])
+def test_intern_exclusion_matches_whole_words_and_reports_configured_term(
+    title: str, exclude_titles: list[str], expected: str | None
+) -> None:
+    assert ranking.excluded_title(title, Settings(exclude_titles=exclude_titles)) == expected
+
+
 def test_rank_drops_excluded_titles_before_scoring(caplog):
     jobs = [_job(1, "Software Engineer"), _job(2, "Senior Software Engineer"), _job(3, "QA Engineer")]
     profile = Profile(full_name="T", skills=["Python", "FastAPI", "React"], titles=["Software Engineer"])

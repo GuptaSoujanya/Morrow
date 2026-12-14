@@ -624,11 +624,13 @@ def _draft_json(plan: ProfilePlan) -> str:
 
 
 def build_plan(profile: Profile, settings: Settings, facts: Optional[str] = None, client: Any = None,
-               path: Path = PLAN_FILE, fresh: bool = False) -> ProfilePlan:
+               path: Path = PLAN_FILE, fresh: bool = False, *, persist: bool = True) -> ProfilePlan:
     """The LLM-written profile with its review and ATS report; cached until the facts change.
 
     The first draft is checked against quality_report; when the reviewer has notes, the model
     rewrites the named fields once and the draft with fewer notes is kept.
+
+    With persist=False, previews can still reuse the cache without writing it.
 
     Raises PlanError when no model is available or it gives no usable plan after a retry.
     """
@@ -643,7 +645,8 @@ def build_plan(profile: Profile, settings: Settings, facts: Optional[str] = None
             report = ats_report(profile.resume_text, cached.target_keywords or profile.skills)
             if cached.ats != report:
                 cached.ats = report
-                _save(path, key, cached)
+                if persist:
+                    _save(path, key, cached)
             logger.info("Reusing the saved profile plan; recalculated the local resume score.")
             return cached
     if client is None:
@@ -676,7 +679,8 @@ def build_plan(profile: Profile, settings: Settings, facts: Optional[str] = None
     plan.ats = ats_report(profile.resume_text, plan.target_keywords or profile.skills)
     if not fresh:
         plan = _keep_better(path, plan, profile, known)
-    _save(path, key, plan)
+    if persist:
+        _save(path, key, plan)
     return plan
 
 

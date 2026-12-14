@@ -421,10 +421,14 @@ def rank(
 
 
 def excluded_title(title: str, settings: Settings) -> Optional[str]:
-    """The EXCLUDE_TITLES word this title carries, or None when it may be ranked."""
+    """The matching EXCLUDE_TITLES term, or None when the title may be ranked."""
     for word in settings.exclude_titles:
-        if word.strip() and _phrase_pattern(word).search(title or ""):
-            return word.strip()
+        word = word.strip()
+        if not word:
+            continue
+        terms = (word, "Internship") if word.casefold() == "intern" else (word,)
+        if any(_phrase_pattern(term).search(title or "") for term in terms):
+            return word
     return None
 
 
@@ -585,9 +589,11 @@ def select_for_application(
     selected.sort(key=lambda candidate: candidate.score, reverse=True)
 
     who = _who(source)
+    target = settings.target_applications
+    target_suffix = " (no personal target)" if target is None else " for a target of %d" % target
     logger.info(
         "%s: selection dropped %d already applied, %d scoring under "
-        "%.0f, and %d older than %d days; %d eligible for a target of %d",
+        "%.0f, and %d older than %d days; %d eligible%s",
         who,
         dropped_applied,
         dropped_score,
@@ -595,18 +601,18 @@ def select_for_application(
         dropped_stale,
         settings.max_days_old,
         len(selected),
-        settings.target_applications,
+        target_suffix,
     )
     _report_near_misses(ranked, settings, is_already_applied, source=source)
 
-    if len(selected) < settings.target_applications:
+    if target is not None and len(selected) < target:
         logger.warning(
             "%s: only %d jobs are eligible, short of the target of %d. Every one "
             "would have to be applicable to reach it, so expect fewer. Lower "
             "MIN_SCORE or raise MAX_DAYS_OLD to widen the pool.",
             who,
             len(selected),
-            settings.target_applications,
+            target,
         )
     return selected
 
