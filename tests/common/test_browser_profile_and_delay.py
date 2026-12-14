@@ -8,12 +8,14 @@ most machine-like thing the run does.
 
 import os
 import sys
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from common import browser, config
+from common import browser, config, connections
 from naukri_bot import cli
 from common.models import Settings
 
@@ -50,6 +52,47 @@ def test_the_profile_is_passed_to_chrome_as_user_data_dir(tmp_path):
 def test_no_user_data_dir_when_disabled():
     options = browser._chrome_options(_settings(browser_profile_dir=""), None)
     assert not [a for a in options.arguments if a.startswith("--user-data-dir=")]
+
+
+@pytest.mark.parametrize("launch", ["chrome", "edge", "managed-chrome"])
+def test_launch_preserves_native_browser_identity(launch: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    driver = Mock(spec=["set_page_load_timeout", "implicitly_wait", "execute_cdp_cmd", "execute_script", "quit"])
+    chrome, edge = Mock(return_value=driver), Mock(return_value=driver)
+    edge_manager = Mock()
+    edge_manager.install.return_value = "/fake/msedgedriver"
+    if launch == "edge":
+        chrome.side_effect = browser.WebDriverException("Synthetic Chrome startup failure")
+    monkeypatch.setattr(browser.webdriver, "Chrome", chrome)
+    monkeypatch.setattr(browser.webdriver, "Edge", edge)
+    monkeypatch.setattr(browser, "chromedriver_path", lambda: "/fake/chromedriver")
+    monkeypatch.setattr(browser, "chromedriver_service", lambda *_: None)
+    monkeypatch.setattr(browser, "EdgeChromiumDriverManager", lambda: edge_manager)
+    monkeypatch.setattr(connections, "chrome_binary", lambda: "")
+    monkeypatch.setattr(browser, "_register_preview", lambda driver: driver)
+    settings = _settings(
+        headless=True,
+        user_agent="Legacy test override",
+        browser_profile_dir=str(tmp_path),
+        session_only=launch == "managed-chrome",
+    )
+
+    launched = browser.create_driver(settings)
+    launched.quit()
+
+    constructor = edge if launch == "edge" else chrome
+    options = constructor.call_args.kwargs["options"]
+    profile = tmp_path / ("edge" if launch == "edge" else "chrome")
+    assert launched is driver
+    assert f"--user-data-dir={profile}" in options.arguments
+    assert "--headless=new" in options.arguments
+    assert not any(arg.startswith("--user-agent") for arg in options.arguments)
+    assert not any("AutomationControlled" in arg for arg in options.arguments)
+    assert "enable-automation" not in options.experimental_options.get("excludeSwitches", [])
+    assert "useAutomationExtension" not in options.experimental_options
+    driver.execute_cdp_cmd.assert_not_called()
+    driver.execute_script.assert_not_called()
+    driver.set_page_load_timeout.assert_called_once_with(60)
+    driver.implicitly_wait.assert_called_once_with(0)
 
 
 def test_legacy_background_is_headless_before_login_checks():

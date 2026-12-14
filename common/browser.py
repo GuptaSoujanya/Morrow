@@ -103,25 +103,6 @@ def chromedriver_service(
     return ChromeService(str(wrapper), log_output=log_output, env={**os.environ, "MORROW_CHROMEDRIVER": path})
 
 
-# The platform part names the system Chrome really runs on: a Mac user agent from a Linux
-# or Windows browser contradicts navigator.platform, which sites read as a bot signal.
-# Chrome reports these exact strings on every CPU, ARM included.
-_UA_PLATFORM = ("Windows NT 10.0; Win64; x64" if os.name == "nt"
-                else "Macintosh; Intel Mac OS X 10_15_7" if sys.platform == "darwin"
-                else "X11; Linux x86_64")
-_CHROME_USER_AGENT = (
-    "Mozilla/5.0 (%s) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36" % _UA_PLATFORM
-)
-_EDGE_USER_AGENT = _CHROME_USER_AGENT + " Edg/131.0.0.0"
-_STEALTH_SCRIPT = """
-Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-"""
-
-
 def profile_dir_for(settings: Settings, browser: str) -> Optional[str]:
     """Absolute per-browser profile directory, or None when disabled.
 
@@ -134,14 +115,10 @@ def profile_dir_for(settings: Settings, browser: str) -> Optional[str]:
     return os.path.join(os.path.abspath(os.path.expanduser(raw)), browser)
 
 
-def _add_common_options(options, user_agent: str, headless: bool,
-                        profile: Optional[str] = None, background: bool = False) -> None:
-    headless = headless or background
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
-    if user_agent:
-        options.add_argument("--user-agent=%s" % user_agent)
+def _add_common_options(
+    options: webdriver.ChromeOptions | webdriver.EdgeOptions, settings: Settings, profile: str | None
+) -> None:
+    headless = settings.headless or settings.background
     if os.environ.get("CHROME_WINDOW_SIZE"):
         # A virtual screen (docker/) has no window manager to maximise to, so fill it exactly.
         options.add_argument("--window-position=0,0")
@@ -170,7 +147,7 @@ def _chrome_options(
     options = webdriver.ChromeOptions()
     if os.environ.get("CHROME_BINARY"):  # set in the Docker image: Debian's chromium
         options.binary_location = os.environ["CHROME_BINARY"]
-    _add_common_options(options, settings.user_agent, settings.headless, profile, settings.background)
+    _add_common_options(options, settings, profile)
     return options
 
 
@@ -178,7 +155,7 @@ def _edge_options(
     settings: Settings, profile: Optional[str] = None
 ) -> webdriver.EdgeOptions:
     options = webdriver.EdgeOptions()
-    _add_common_options(options, settings.user_agent, settings.headless, profile, settings.background)
+    _add_common_options(options, settings, profile)
     return options
 
 
@@ -259,17 +236,6 @@ def _configure_driver(driver: WebDriver) -> WebDriver:
     _bound_commands(driver)
     driver.set_page_load_timeout(60)
     driver.implicitly_wait(0)
-    try:
-        driver.execute_cdp_cmd(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {"source": _STEALTH_SCRIPT},
-        )
-    except (AttributeError, WebDriverException) as exc:
-        logger.warning(
-            "Could not install the browser anti-detection script (%s): %s",
-            type(exc).__name__,
-            exc,
-        )
     return driver
 
 
@@ -285,7 +251,7 @@ def _discard_driver(driver: WebDriver) -> None:
 
 
 def create_driver(settings: Settings) -> webdriver.Remote:
-    """Create a stealth-configured Chrome or Edge WebDriver.
+    """Create a Chrome or Edge WebDriver without overriding browser identity.
 
     Tries the persistent profile first and falls back to a throwaway session if
     that fails, because a profile directory already held open by another Chrome
