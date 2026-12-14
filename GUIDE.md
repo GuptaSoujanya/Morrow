@@ -95,7 +95,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 **One command** (new users start here):
 
 ```bash
-git clone --recurse-submodules https://github.com/GuptaSoujanya/Morrow.git
+git clone https://github.com/GuptaSoujanya/Morrow.git
 cd Morrow
 bash setup.sh
 ```
@@ -114,8 +114,9 @@ under `user/` on your computer. Flags: `--provider claude|kiro`, `--skip-login`,
 **Step by step** (the same result by hand):
 
 ```bash
-git clone --recurse-submodules https://github.com/GuptaSoujanya/Morrow.git
+git clone https://github.com/GuptaSoujanya/Morrow.git
 cd Morrow
+git submodule update --init -- froned-dashbord
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.lock          # exact, hashed versions (or requirements.txt)
 
@@ -1607,11 +1608,11 @@ the bots read and write lives in two plain clones next to it, both ignored by th
 
 Submodules (code only): `froned-dashbord/` ([Morrow-frontend](https://github.com/GuptaSoujanya/Morrow-frontend),
 the dashboard), `morrow-api/` ([Morrow-api](https://github.com/GuptaSoujanya/Morrow-api), accounts and
-billing) and `hunt/` ([Morrow-hunt](https://github.com/GuptaSoujanya/Morrow-hunt), the security audit
+billing) and `hunt/` ([Morrow-hunt](https://github.com/GuptaSoujanya/Morrow-hunt), the private security audit
 harness whose last verdict is in `QUARRY.md`). Commit and push inside a submodule's folder; its "Bump
 Morrow" workflow asks this repo's "Bump submodules" workflow to point `main` at the new commit; it runs
-only on such a push or by hand from the Actions tab, never on a timer. Then `git pull` here. Every code repo needs `MORROW_BUMP_TOKEN`, a fine-grained
-token with Contents read/write.
+only on such a push or by hand from the Actions tab, never on a timer. Then `git pull` here. See the
+[submodule runbook](.github/SUBMODULES.md) for credential rotation, manual sync and verification.
 
 ```
 Morrow/
