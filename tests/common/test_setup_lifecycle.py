@@ -48,6 +48,54 @@ def test_installer_names_another_model_and_keeps_its_key_on_reruns(tmp_path):
     assert values['LLM_BASE_URL'] == 'https://api.groq.com/openai/v1'
 
 
+@pytest.mark.parametrize(('backend', 'researcher'), [('openai', 'kiro'), ('claude-cli', None)])
+def test_selecting_codex_changes_only_text_provider_settings(
+    tmp_path: Path, backend: str, researcher: str | None,
+) -> None:
+    env = tmp_path / '.env'
+    saved_settings = (
+        '# Keep these local choices\n'
+        'LLM_API_KEY="synthetic key"\nLLM_BASE_URL=http://localhost:1234/v1\n'
+        'BROWSER_AGENT=true\nBROWSER_AGENT_LIMIT=3\nBROWSER_AGENT_BUDGET_USD=0.75\n'
+        'CHROME_BINARY=/example/chrome\nCHROMEDRIVER=/example/driver\n'
+        'NAUKRI_PASSWORD="synthetic password"\nCUSTOM=yes\n'
+    )
+    if researcher:
+        saved_settings += f"export PIPELINE_AI_CLI='{researcher}' # research only\n"
+    env.write_text(saved_settings + f'LLM_BACKEND={backend}\nLLM_MODEL=previous-provider-model\n')
+    profile = tmp_path / 'user' / 'inputs' / 'profile.yaml'
+    profile.parent.mkdir(parents=True)
+    profile.write_text('name: Synthetic Candidate\n')
+
+    defaults.configure(tmp_path, 'codex')
+    first = env.read_text()
+    defaults.configure(tmp_path, 'codex')
+
+    assert env.read_text() == first == saved_settings + 'LLM_BACKEND=codex-cli\n'
+    assert profile.read_text() == 'name: Synthetic Candidate\n'
+    assert env.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(('provider', 'backend', 'new_model'), [
+    ('codex', 'codex-cli', None),
+    ('claude', 'claude-cli', None),
+    ('kiro', 'kiro-cli', None),
+    ('openai', 'openai', None),
+    ('openai', 'openai', 'new-server-model'),
+])
+def test_codex_model_survives_only_reselection_or_explicit_replacement(
+    tmp_path: Path, provider: str, backend: str, new_model: str | None,
+) -> None:
+    env = tmp_path / '.env'
+    env.write_text('LLM_BACKEND=codex-cli\nexport LLM_MODEL="intentional-codex-model"\n')
+
+    defaults.configure(tmp_path, provider, {'LLM_MODEL': new_model} if new_model else None)
+
+    values = dotenv_values(env)
+    assert values['LLM_BACKEND'] == backend
+    assert values.get('LLM_MODEL') == ('intentional-codex-model' if provider == 'codex' else new_model)
+
+
 def test_installer_help_has_no_setup_side_effects(tmp_path):
     script = tmp_path / 'setup.sh'; script.write_text((ROOT / 'setup.sh').read_text())
     result = subprocess.run(['bash', str(script), '--help'], capture_output=True, text=True)

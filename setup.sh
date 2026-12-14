@@ -8,13 +8,14 @@ export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/
 provider=""; login=1; start=1; browser=1; check=0
 usage() {
   cat <<'HELP'
-Usage: bash setup.sh [--provider claude|kiro|openai] [--skip-login] [--no-start] [--no-open] [--check]
+Usage: bash setup.sh [--provider claude|kiro|codex|openai] [--skip-login] [--no-start] [--no-open] [--check]
 
 Installs the dashboard and Python dependencies, guides AI sign-in, and starts
 the local dashboard and bot API at http://127.0.0.1:8100.
 Supported: macOS and Linux. Your saved profile and answers are kept on reruns.
 
---provider     Choose the AI assistant to install/configure (default: claude).
+--provider     Choose the AI assistant to install/configure (keeps a saved choice).
+               codex uses an installed Codex CLI for text only.
                openai is a free or other OpenAI-compatible model (Ollama, Groq,
                OpenRouter, ...) for people without a Claude or Kiro subscription;
                see FREE_MODEL.md. The browser agent and web research still need
@@ -37,7 +38,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-case "$provider" in ''|claude|kiro|openai) ;; *) echo 'Choose --provider claude, kiro or openai.' >&2; exit 2 ;; esac
+case "$provider" in ''|claude|kiro|codex|openai) ;; *) echo 'Choose --provider claude, kiro, codex or openai.' >&2; exit 2 ;; esac
 case "$(uname -s)" in Darwin) platform=darwin ;; Linux) platform=linux ;; *) echo 'Use macOS or Linux for this local browser-automation setup.' >&2; exit 1 ;; esac
 find_python() {
   for candidate in python3.12 python3.13 python3.14 python3.11 python3; do
@@ -48,6 +49,16 @@ find_python() {
   return 1
 }
 node_ok() { command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||a===22&&b>=19?0:1)' 2>/dev/null; }
+saved_provider() {
+  if [ -f .env ] && [ -x venv/bin/python ]; then
+    venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","codex-cli":"codex","openai":"openai"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))'
+  fi
+}
+codex_ready() {
+  if command -v codex >/dev/null; then return 0; fi
+  echo 'Missing: Codex CLI. Install it with `npm install -g @openai/codex`, ensure `codex` is on PATH, then run `codex login` and retry setup.' >&2
+  return 1
+}
 if [ "$check" -eq 1 ]; then
   failed=0
   for tool in git curl pdftotext; do
@@ -55,7 +66,9 @@ if [ "$check" -eq 1 ]; then
   done
   if find_python; then echo "Ready: $python_bin"; else echo 'Missing: Python 3.11+'; failed=1; fi
   if node_ok; then echo 'Ready: Node.js 22.19+'; else echo 'Missing: Node.js 22.19+'; failed=1; fi
-  if command -v claude >/dev/null || command -v kiro-cli >/dev/null; then echo 'Ready: AI assistant installed (sign-in checked when preparing answers)'
+  if [ "${provider:-$(saved_provider 2>/dev/null || true)}" = codex ]; then
+    if codex_ready; then echo 'Ready: Codex CLI installed (text only)'; else failed=1; fi
+  elif command -v claude >/dev/null || command -v kiro-cli >/dev/null; then echo 'Ready: AI assistant installed (sign-in checked when preparing answers)'
   elif grep -qE "^LLM_BACKEND=['\"]?openai" .env 2>/dev/null; then echo 'Ready: OpenAI-compatible model (LLM_BACKEND=openai)'
   else echo 'Missing: Claude or Kiro CLI, or an OpenAI-compatible model (--provider openai)'; failed=1; fi
   exit "$failed"
@@ -118,33 +131,32 @@ if ! venv/bin/python -c 'from common.connections import chrome_binary; import sy
 fi
 venv/bin/python -c 'from common.connections import chrome_binary; import sys; sys.exit(0 if chrome_binary() else "Chrome/Chromium is unavailable. Install it, then retry setup.")'
 echo '3/5 · Connecting your AI assistant'
-if [ -z "$provider" ] && [ -f .env ]; then
-  provider=$(venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","openai":"openai"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))')
-fi
+if [ -z "$provider" ]; then provider=$(saved_provider); fi
 if [ -z "$provider" ]; then
   if command -v claude >/dev/null; then provider=claude
   elif command -v kiro-cli >/dev/null; then provider=kiro
-  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro/openai, default claude]: ' provider; provider=${provider:-claude}
+  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro/codex/openai, default claude]: ' provider; provider=${provider:-claude}
   else provider=claude; fi
 fi
 case "$provider" in
   claude) binary=claude; installer=https://claude.ai/install.sh ;;
   kiro) binary=kiro-cli; installer=https://cli.kiro.dev/install ;;
+  codex) codex_ready || exit 1; binary=codex ;;
   openai) binary='' ;;  # a model server: nothing to install here
-  *) echo 'Choose claude, kiro or openai and run setup again.' >&2; exit 2 ;;
+  *) echo 'Choose claude, kiro, codex or openai and run setup again.' >&2; exit 2 ;;
 esac
 if [ -n "$binary" ]; then
-  if ! command -v "$binary" >/dev/null; then
+  if [ "$provider" != codex ] && ! command -v "$binary" >/dev/null; then
     curl -fL --retry 3 "$installer" -o ".runtime/downloads/$provider-install.sh"
     bash ".runtime/downloads/$provider-install.sh"
   fi
   command -v "$binary" >/dev/null || { echo "Open a new terminal, then run bash setup.sh --provider $provider again." >&2; exit 1; }
   if [ "$login" -eq 1 ]; then
-    if [ "$provider" = claude ]; then
-      if ! claude auth status >/dev/null 2>&1; then claude auth login; fi
-    else
-      if ! kiro-cli whoami >/dev/null 2>&1; then kiro-cli login; fi
-    fi
+    case "$provider" in
+      claude) if ! claude auth status >/dev/null 2>&1; then claude auth login; fi ;;
+      kiro) if ! kiro-cli whoami >/dev/null 2>&1; then kiro-cli login; fi ;;
+      codex) if ! codex login status >/dev/null 2>&1; then codex login; fi ;;
+    esac
   fi
 fi
 venv/bin/python scripts/setup_defaults.py "$provider"

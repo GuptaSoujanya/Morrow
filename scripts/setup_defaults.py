@@ -1,8 +1,8 @@
 """Set the chosen local AI provider without replacing credentials or saved inputs.
 
-claude and kiro are CLIs on PATH. openai is any OpenAI-compatible model server (Ollama,
+claude, kiro and codex are CLIs on PATH; codex is text-only. openai is any OpenAI-compatible model server (Ollama,
 LM Studio, OpenAI, Groq, OpenRouter, ...); on a terminal its LLM_BASE_URL, LLM_MODEL and
-LLM_API_KEY are asked for, and a blank answer keeps what .env already has.
+LLM_API_KEY are asked for, and blank answers keep settings that apply to that provider.
 """
 import getpass
 import re
@@ -21,8 +21,9 @@ API_KEYS = ('LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY')
 
 def configure(root, provider, api=None):
     """Write the provider to .env; api maps any of API_KEYS to a new value."""
-    if provider not in ('claude', 'kiro', 'openai'):
-        raise ValueError('Choose claude, kiro or openai.')
+    if provider not in ('claude', 'kiro', 'codex', 'openai'):
+        raise ValueError('Choose claude, kiro, codex or openai.')
+    backend = provider if provider == 'openai' else provider + '-cli'
     api = {key: value for key, value in (api or {}).items() if key in API_KEYS and value}
     target = Path(root) / '.env'
     if target.is_symlink():
@@ -30,24 +31,27 @@ def configure(root, provider, api=None):
     with locked_file(target):
         from dotenv import dotenv_values
         current = dotenv_values(target) if target.exists() else {}
-        replaced = ('LLM_BACKEND', 'PIPELINE_AI_CLI', *api)
-        if provider != 'openai' and current.get('LLM_BACKEND') == 'openai':
-            # LLM_MODEL named the other server's model; claude or kiro would be started with it.
-            replaced += ('LLM_MODEL',)
+        previous = current.get('LLM_BACKEND')
+        replaced = {'LLM_BACKEND', *api}
+        if provider != 'codex':
+            replaced.add('PIPELINE_AI_CLI')
+        if previous != backend and (provider == 'codex' or previous in ('codex-cli', 'openai')):
+            # A model override belongs to the previous backend, unless explicitly replaced below.
+            replaced.add('LLM_MODEL')
         original = target.read_text() if target.exists() else '# Local Morrow settings; do not commit.\nDRY_RUN=true\nANSWER_MODE=auto\n'
+        key_pattern = '|'.join(sorted(replaced))
         lines = [line for line in original.splitlines()
-                 if not re.match(r'^\s*(?:export\s+)?(?:' + '|'.join(replaced) + r')\s*=', line)]
-        binary = chrome_binary()
-        if binary and not current.get('CHROME_BINARY'):
-            lines.append("CHROME_BINARY='" + binary.replace("'", "\\'") + "'")
-        driver = shutil.which('chromedriver')
-        if driver and not current.get('CHROMEDRIVER'):
-            lines.append("CHROMEDRIVER='" + driver.replace("'", "\\'") + "'")
-        if provider == 'openai':
-            # No PIPELINE_AI_CLI: web research keeps using claude or kiro where one is installed.
-            lines.append('LLM_BACKEND=openai')
-        else:
-            lines.extend(['LLM_BACKEND=' + provider + '-cli', 'PIPELINE_AI_CLI=' + provider])
+                 if not re.match(r"^\s*(?:export\s+)?('?)(?:" + key_pattern + r")\1\s*=", line)]
+        if provider != 'codex':
+            binary = chrome_binary()
+            if binary and not current.get('CHROME_BINARY'):
+                lines.append("CHROME_BINARY='" + binary.replace("'", "\\'") + "'")
+            driver = shutil.which('chromedriver')
+            if driver and not current.get('CHROMEDRIVER'):
+                lines.append("CHROMEDRIVER='" + driver.replace("'", "\\'") + "'")
+        lines.append('LLM_BACKEND=' + backend)
+        if provider in ('claude', 'kiro'):
+            lines.append('PIPELINE_AI_CLI=' + provider)
         # Single-quoted dotenv values do not expand $VARIABLE or run shell text.
         lines.extend(key + "='" + value.replace('\\', '\\\\').replace("'", "\\'") + "'" for key, value in api.items())
         atomic_write_text(target, '\n'.join(lines) + '\n')
@@ -63,7 +67,8 @@ def ask_api(root):
           'Groq https://api.groq.com/openai/v1, OpenRouter https://openrouter.ai/api/v1; empty for OpenAI.')
     answers = {}
     for key, question in (('LLM_BASE_URL', 'Server address'), ('LLM_MODEL', 'Model name, e.g. gemma4:12b-it-qat')):
-        shown = ' [%s]' % current[key] if current.get(key) else ''
+        saved = current.get(key) if key != 'LLM_MODEL' or current.get('LLM_BACKEND') != 'codex-cli' else None
+        shown = ' [%s]' % saved if saved else ''
         answers[key] = input('%s%s: ' % (question, shown)).strip()
     answers['LLM_API_KEY'] = getpass.getpass('API key (blank for Ollama or LM Studio, or to keep it): ').strip()
     return answers
