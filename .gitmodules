@@ -10,7 +10,3 @@
 	path = hunt
 	url = https://github.com/GuptaSoujanya/Morrow-hunt.git
 	branch = main
-[submodule "studio"]
-	path = studio
-	url = https://github.com/GuptaSoujanya/Morrow-studio.git
-	branch = main
