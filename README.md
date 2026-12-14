@@ -154,6 +154,19 @@ On a free model Morrow ranks jobs, answers screening questions, tailors your res
 onboarding. The browser agent, which finishes applications the form filler cannot, and the features that
 search the web (briefings, company research, course lessons) still need Claude Code or Kiro CLI.
 
+**Codex on an existing macOS or Linux setup.** To use your existing ChatGPT sign-in (`codex login`),
+run `venv/bin/python scripts/setup_defaults.py codex` from the Morrow folder. Then check the provider
+with `venv/bin/python -m common.model_check`. Codex uses your resume and saved facts to draft text,
+rank matches and answer screening questions. It doesn't review profiles across boards or take over
+the browser when a site gets stuck.
+
+**Optional first native Naukri run:** `venv/bin/python -m naukri_bot --planned-headline-first --limit 1`.
+Append `--dry-run` for a preview that neither submits an application nor saves or verifies a live change.
+On a live run, Morrow's own browser checks only the Naukri headline before applying. It saves the planned
+headline only if it differs and won't apply unless it verifies the intended text on Naukri. The bot may
+inspect several postings: `--limit 1` counts only a submission that Naukri confirms. This path doesn't
+invoke Claude, send outreach or open employer forms.
+
 ### Day to day
 
 | Command | Does |

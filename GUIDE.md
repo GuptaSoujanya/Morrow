@@ -277,7 +277,7 @@ python3 -m naukri_bot [options]
 | Flag | Effect |
 |---|---|
 | `--dry-run` | rank and report, never click Apply; zero quota |
-| `--limit N` | apply to at most N jobs this run (never more than the remaining quota) |
+| `--limit N` | cap total applications this run at N across native and company-site routes; the native quota still applies |
 | `--min-score S` | relevance floor 0-100 (default 55) |
 | `--max-days-old D` | ignore postings older than D days (default 7; unknown age is kept) |
 | `--keywords K1,K2` | override the resume-derived search keywords |
@@ -312,7 +312,7 @@ python3 -m sites_bot.platforms --site hirist [--site instahyre ...] | --site all
 | Flag | Effect |
 |---|---|
 | `--site NAME` | (`sites_bot.platforms` only) board to work on; repeat for several; `all` is every board; default `PLATFORMS` in `.env` |
-| `--limit N` | applications per board this run (default `PLATFORM_LIMIT`, 10) |
+| `--limit N` | cap applications per board this run; omit to use `PLATFORM_LIMIT` |
 | `--dry-run` | collect, rank and open each job, click nothing |
 | `--update-profile` | refresh the board profile through the browser agent, then apply |
 | `--profile-only` | refresh the board profile and apply nowhere |
@@ -514,15 +514,15 @@ browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
 `python3 -m naukri_bot` collects a large candidate pool from freshness-sorted keyword searches (keywords
 derived from **your** resume unless `KEYWORDS` is set) plus the recommended feed, scores every job
 against your resume and its posting age, drops anything already applied to in a previous run and
-anything below `MIN_SCORE` or older than `MAX_DAYS_OLD`, and applies to the best ones until the daily
-quota is spent. Always do one `--dry-run` after changing your profile or keywords.
+anything below `MIN_SCORE` or older than `MAX_DAYS_OLD`, and applies to the best eligible jobs within
+the run and provider limits. Always do one `--dry-run` after changing your profile or keywords.
 
 The rules it will not break:
 
 - **Nothing is reported as applied unless it is verified.** Login, apply and questionnaire submission
   each have an explicit verification step.
-- **Quota is debited only for confirmed Naukri-native applications.** "Apply on company site" leaves
-  Naukri and consumes none; it is recorded as skipped (or handed to the company-site flow, below).
+- **Only accepted Naukri-native Apply clicks use Naukri's 50-per-rolling-24-hour quota.** This includes
+  accepted clicks that open a questionnaire. "Apply on company site" uses none of that quota.
 - **Screening questions are answered only from facts you supplied.** A question that needs a fact not
   in your files abandons that application rather than guessing. There is no fuzzy matching.
 - **Ranking is ours, not Naukri's.**
@@ -572,10 +572,12 @@ The same scoring runs for Naukri and for the four boards (`naukri_bot/ranking.py
    (the CLI was down, say), a live run sends nothing rather than apply on lexical scores alone. Set it
    to 0 to allow a lexical-only run, or `LLM_BACKEND=none` to always rank that way.
 6. **Select.** Jobs not already applied to, scoring at least `MIN_SCORE`, no older than `MAX_DAYS_OLD`,
-   at most `MAX_PER_COMPANY` (3) per employer (names are normalised: "Soul AI" and "Soul Ai Pvt Ltd"
-   are one company; 0 disables the cap). The whole sorted queue is kept because company-site redirects
-   and unanswerable questions only show up with the page open; the run stops after
-   `TARGET_APPLICATIONS` confirmed applications. Near misses (up to 20 jobs within 10 points of the bar)
+   and below the `MAX_PER_COMPANY` cap (default 2 open applications per employer across all bots over
+   `OPEN_APPLICATION_DAYS` (30 days); employer names are normalised; `0` disables the cap).
+   The whole sorted queue is kept because company-site redirects
+   and unanswerable questions only show up with the page open. The run target counts confirmed native
+   and company-site applications together, including confirmed questionnaire submissions.
+   Near misses (up to 20 jobs within 10 points of the bar)
    are logged with their reasons so you can see what a lower `MIN_SCORE` would have added.
 
 ### Early Access on Naukri
@@ -606,7 +608,8 @@ that does not flip, or a redirect that is not Naukri's confirmation. `--dry-run`
 Statuses: `applied`, `applied_platform` (a board), `applied_external` (a company site),
 `already_applied`, `external_skipped`, `external_manual` (left in `company_sites.md`), `abstained`,
 `no_apply_button`, `quota_expired`, `session_expired`, `chatbot_timeout`, `naukri_refused`, `error`.
-Only `applied` debits the Naukri quota, counted over a **rolling 24 hours**, not a calendar day.
+Only accepted Naukri-native Apply clicks debit the Naukri quota, counted over a **rolling 24 hours**,
+not a calendar day.
 
 What the ledger protects you from:
 
@@ -780,8 +783,9 @@ applying to <role> at <company>: <reason>. Change it if it is wrong.` above it, 
 
 ### Company websites ("Apply on company site")
 
-With `EXTERNAL_APPLY=true` the bot follows Naukri's (or a board's) company-site button for up to
-`EXTERNAL_APPLY_LIMIT` jobs a run (never on a dry run) and works the employer's form:
+With `EXTERNAL_APPLY=true` the bot follows the company-site button (never on a dry run) and works
+the employer's form. `EXTERNAL_APPLY_LIMIT` caps attempts in a Naukri run; other boards have their
+own independent budgets:
 
 1. **Opens the site** in a new tab and recognises the system behind it (Greenhouse, Lever, Ashby,
    Workable, SmartRecruiters, ...), clicking through an "Apply" button when the form is behind one. A
@@ -820,7 +824,8 @@ With `EXTERNAL_APPLY=true` the bot follows Naukri's (or a board's) company-site 
 Sign in to Google once, while no bot is running: `python3 -m sites_bot.external --google-login` (the
 bot types your email, you finish the passkey or prompt) or `python3 scripts/google_login.py` (plain Chrome on
 the bot's profile). Work one page by hand with `--url ... --title ... --company ... --dry-run`.
-Company-site applications use no Naukri quota and never count toward `TARGET_APPLICATIONS`.
+Confirmed company-site applications from a Naukri run count toward its `TARGET_APPLICATIONS` (or
+explicit `--limit`) but do not spend Naukri's native quota.
 
 ### Browser agent: Claude Code takes over a stuck site
 
@@ -1448,8 +1453,8 @@ values in `.env.example`; where the code's own default differs it is noted.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `DAILY_QUOTA` | 50 | Naukri's hard cap |
-| `TARGET_APPLICATIONS` | 50 | how many to use this morning, minus what the last 24 h already spent |
+| `DAILY_QUOTA` | 50 | local ceiling on native Naukri applies per rolling 24 hours; `0` removes only the local ceiling, not Naukri's 50 limit |
+| `TARGET_APPLICATIONS` | 100 (code default 50) | total confirmed applications per Naukri run across both routes; `all` removes the configured run target, but an explicit `--limit` still caps the run |
 | `MAX_CANDIDATES` | 400 | candidate pool before ranking |
 | `LLM_RANK_TOP_N` | 400 (code default 150) | how many top lexical candidates the LLM scores |
 | `LLM_RANK_WORKERS` | 3 | ranking calls side by side |
@@ -1459,7 +1464,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `LOCATION` | empty | all locations |
 | `PAGES_PER_KEYWORD` | 3 | search pages per keyword |
 | `SEARCH_EXPERIENCE_YEARS` | 0 | ask Naukri for jobs whose range covers this many years (0 off) |
-| `MAX_PER_COMPANY` | (code) 3 | applications per company per run |
+| `MAX_PER_COMPANY` | 2 | open applications per employer across all bots over `OPEN_APPLICATION_DAYS` (30 days); `0` disables the cap |
 
 **Browser and run mode**
 
@@ -1471,6 +1476,23 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `MAX_START_DELAY_SECONDS` | 0 | random wait before a scheduled run (launchd scripts set 600) |
 | `CHROME_BINARY`, `CHROMEDRIVER`, `CHROME_WINDOW_SIZE`, `USER_AGENT` | auto | override the browser (set in the Docker image) |
 | `LEDGER_JOURNAL_MODE` | WAL | `DELETE` when the ledger is shared with Docker containers |
+
+**Workspace preference example: any day or time, no configured run-count caps**
+
+```dotenv
+RUN_WINDOW=
+RUN_DAYS=all
+TARGET_APPLICATIONS=all
+PLATFORM_LIMIT=all
+EXTERNAL_APPLY_LIMIT=all
+DAILY_QUOTA=0
+MAX_PER_COMPANY=0
+```
+
+An empty `RUN_WINDOW` removes the time restriction; `RUN_DAYS=all` allows every day. `all` is
+case-insensitive and applies only to eligible jobs found. It does not broaden discovery, lower score
+thresholds, or bypass holds. Numeric `0` retains its existing meaning for each budget; it is not an
+alias for `all`. This example changes no defaults and requires no live run or launch command.
 
 **LLM and answers**
 
@@ -1507,10 +1529,10 @@ values in `.env.example`; where the code's own default differs it is noted.
 | Key | Default | Meaning |
 |---|---|---|
 | `EXTERNAL_APPLY` | false | follow "Apply on company site" |
-| `EXTERNAL_APPLY_LIMIT` | 15 (code default 5) | company sites per run |
+| `EXTERNAL_APPLY_LIMIT` | 15 (code default 5) | company-site attempt budget per Naukri run when enabled, separate from other boards' budgets; `all` removes this cap |
 | `BROWSER_AGENT` | false | hand stuck sites to Claude Code |
 | `BROWSER_AGENT_LIMIT` | 5 | tasks per run |
-| `BROWSER_AGENT_TIMEOUT_S` | 900 | seconds per task |
+| `BROWSER_AGENT_TIMEOUT_S` | 600 | seconds per application task; on timeout, check whether it was sent before allowing a retry |
 | `BROWSER_AGENT_BUDGET_USD` | 5 | dollars per task |
 | `BROWSER_AGENT_MODEL` | empty | claude model alias |
 | `BROWSER_AGENT_MCP` | `npx -y @playwright/mcp@0.0.83` | the MCP server command (pinned) |
@@ -1520,7 +1542,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 | Key | Default | Meaning |
 |---|---|---|
 | `PLATFORMS` | hirist,instahyre | boards for `sites_bot.platforms` and the pipeline (`cutshort`, `wellfound` too) |
-| `PLATFORM_LIMIT` | 10 | applications per board per run |
+| `PLATFORM_LIMIT` | 100 (code default 10) | applications per board per run; also caps the startup shortlist; `all` removes the configured cap, but an explicit `--limit` still applies |
 | `COLD_EMAIL_LIMIT` | 10 | drafts per run |
 | `OUTREACH` | false | the outreach round, as the pipeline's last stage |
 | `OUTREACH_SEND_EMAIL` | false | send the round's emails from your Gmail instead of leaving drafts |
