@@ -85,6 +85,18 @@ def test_fit_answers_and_journal_signals(settings):
     assert data["profile"]["under_three_years"] is True
 
 
+@pytest.mark.parametrize(("cap", "expected"), [(0, {}), (1, {"repeated co": 2})])
+def test_fit_reports_companies_over_an_enabled_cap(cap: int, expected: dict[str, int]) -> None:
+    applications = [
+        {"status": "applied", "company": "Repeated Co"},
+        {"status": "applied_platform", "company": " repeated co "},
+        {"status": "applied", "company": "Single Co"},
+        {"status": "error", "company": "Single Co"},
+    ]
+
+    assert local.fit(applications, Settings(max_per_company=cap))["companies_over_cap"] == expected
+
+
 def test_rootcause_orders_and_names_fixes(settings):
     data = local.analyse(settings)
     cv = resume.analyse(settings, data["applications"], data["profile"])

@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -361,6 +362,23 @@ def test_an_nvite_is_a_naukri_job_on_every_panel(tmp_path, monkeypatch):
     boards = {b["key"]: b for b in data["boards"]}
     assert "nvite" not in boards
     assert data["sent"]["naukri"] == boards["naukri"]["sent"] == data["funnel"]["naukri"]["steps"][-1]["count"] == 3
+
+
+@pytest.mark.parametrize(("daily_quota", "limit"), [("0", 50), ("75", 50), ("40", 40), ("", 50)])
+def test_overview_shows_the_effective_native_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, daily_quota: str, limit: int,
+) -> None:
+    monkeypatch.delenv("DAILY_QUOTA", raising=False)
+    monkeypatch.delenv("MIN_SCORE", raising=False)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(state, "APPLY", tmp_path)
+    (tmp_path / ".env").write_text(f"DAILY_QUOTA={daily_quota}\n", encoding="utf-8")
+    now = dt.datetime(2026, 10, 13, 12, tzinfo=dt.timezone.utc)
+
+    data = state.overview(today=now.date(), now=now, db=tmp_path / "missing.db")
+
+    assert data["quota"] == {"used": 0, "limit": limit}
+    assert type(data["quota"]["limit"]) is int
 
 
 def test_overview_counts_what_the_ledger_holds(tmp_path, monkeypatch):

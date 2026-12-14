@@ -137,14 +137,25 @@ def test_the_report_says_where_the_collected_jobs_went(monkeypatch, tmp_path):
 
 
 def test_a_run_that_reached_its_target_says_so():
-    short = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 48,
+    short = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 47,
                                 "applied_external": 2, "target": 50, "min_score": 45})
+    combined = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 48,
+                                   "applied_external": 2, "target": 50, "min_score": 45})
     full = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 50,
                                "applied_external": 2, "target": 50, "min_score": 45})
 
-    assert short == "collected 90; 60 eligible, 55 tried, 50 applied"
+    assert short == "collected 90; 60 eligible, 55 tried, 49 applied"
+    assert combined == "collected 90; 60 eligible, 55 tried, 50 applied (stopped at the target of 50)"
     assert full == "collected 90; 60 eligible, 55 tried, 52 applied (stopped at the target of 50)"
     assert report.funnel_text({"collected": 5}) == ""
+
+
+@pytest.mark.parametrize("target", [{"target": None}, {"target": 0}, {}], ids=["null", "zero", "omitted"])
+def test_a_run_without_a_personal_target_reports_applications_without_a_stop(target: dict[str, int | None]) -> None:
+    text = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 50,
+                               "applied_external": 2, **target})
+
+    assert text == "collected 90; 60 eligible, 55 tried, 52 applied"
 
 
 def test_a_day_without_a_run_says_so_and_creates_no_database(tmp_path):

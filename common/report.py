@@ -71,13 +71,15 @@ def funnel_text(record: Dict[str, Any]) -> str:
     line = "collected %d" % record.get("collected", 0)
     if dropped:
         line += "; dropped %s" % dropped
+    applied = record.get("applied", 0) + record.get("applied_external", 0)
     line += "; %d eligible, %d tried, %d applied" % (
         record.get("eligible", 0),
         record.get("attempted", 0),
-        record.get("applied", 0) + record.get("applied_external", 0),
+        applied,
     )
-    if record.get("applied", 0) >= record.get("target", 0) > 0:
-        line += " (stopped at the target of %d)" % record["target"]
+    target = record.get("target")
+    if target is not None and applied >= target > 0:
+        line += " (stopped at the target of %d)" % target
     return line
 
 

@@ -215,9 +215,10 @@ def fix_settings(env_path: Path, causes: Sequence[Dict[str, Any]], day: str, tra
     for key, proposal in proposed.items():
         rule = SETTING_RULES[key]
         current = now.get(key)
-        if not rule.stricter(current, proposal["value"]):
+        unlimited_target = key == "TARGET_APPLICATIONS" and (current or "").strip().lower() == "all"
+        if unlimited_target or not rule.stricter(current, proposal["value"]):
             skipped.append({"key": key, "current": current or "", "proposed": proposal["value"],
-                            "why": "already as strict or stricter"})
+                            "why": "explicit unlimited target" if unlimited_target else "already as strict or stricter"})
             continue
         if key == "EXCLUDE_TITLES" and current:
             proposal = dict(proposal, value=_union_titles(current, proposal["value"]))
@@ -226,7 +227,7 @@ def fix_settings(env_path: Path, causes: Sequence[Dict[str, Any]], day: str, tra
                         "cause": proposal["cause"], "note": note}
     research = "Read %d .env values and %d settings the causes name: %s." % (
         len(now), len(proposed), ", ".join("%s=%s" % (k, v["value"]) for k, v in proposed.items()) or "none")
-    verify = "%d differ from the file and are stricter than what is set; %d already satisfied." % (len(changes), len(skipped))
+    verify = "%d differ from the file and are stricter than what is set; %d skipped." % (len(changes), len(skipped))
     if not changes:
         trail.add("Settings in .env", research=research, verify=verify, check="nothing to check", execute="no change",
                   ok=True, changed=0)

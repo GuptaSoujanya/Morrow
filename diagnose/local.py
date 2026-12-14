@@ -215,7 +215,7 @@ def fit(applications: List[Dict[str, Any]], settings: Settings) -> Dict[str, Any
             if re.search(r"\d\+?\s*(years|yrs)", gap, re.IGNORECASE):
                 years_gap += 1
     companies = Counter((record.get("company") or "").strip().lower() for record in submitted)
-    repeats = {name: count for name, count in companies.items() if count > settings.max_per_company and name}
+    repeats = {name: count for name, count in companies.items() if name and 0 < settings.max_per_company < count}
     return {
         "score_bands": dict(bands),
         "median_score": sorted(scored)[len(scored) // 2] if scored else None,

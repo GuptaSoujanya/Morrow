@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from common.models import ApplyStatus, Settings
 from common.report import OUTCOMES, course_modules as plan_order
 from common import os_compat, paths
+from naukri_bot.quota import effective_quota
 
 APPLY = Path(__file__).resolve().parent.parent
 COURSE = APPLY / paths.course_dir()
@@ -994,7 +995,7 @@ def overview(
         },
         "quota": {
             "used": sum(1 for row in applications if row["quota_consumed"] and row["moment"] and row["moment"] >= cutoff),
-            "limit": int(_setting_number("DAILY_QUOTA", Settings.daily_quota)),
+            "limit": effective_quota(int(_setting_number("DAILY_QUOTA", Settings.daily_quota))),
         },
         "attempts": sum(outcomes.values()),
         "outcomes": [

@@ -59,6 +59,28 @@ def test_fix_settings_rewrites_only_weaker_values_and_keeps_a_backup(tmp_path):
     assert again["changes"] == {} and not again["written"]
 
 
+@pytest.mark.parametrize(("target", "expected"), [
+    ("all", "all"),
+    ('" AlL "', '" AlL "'),
+    ("'ALL'", "'ALL'"),
+    ("40", "20"),
+])
+def test_fix_settings_preserves_only_the_explicit_unlimited_target(
+    tmp_path: Path, target: str, expected: str,
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text(f"TARGET_APPLICATIONS={target}\nDAILY_QUOTA=0\nMIN_SCORE=30\n")
+
+    result = autofix.fix_settings(env, CAUSES, "2026-11-11", Trail(), False, tmp_path / "work")
+
+    assert set(result["changes"]) == {"MIN_SCORE", "EXCLUDE_TITLES", "MAX_YEARS_OVER", "MAX_CANDIDATES"} | (
+        {"TARGET_APPLICATIONS"} if target != expected else set()
+    )
+    assert f"TARGET_APPLICATIONS={expected}" in env.read_text().splitlines()
+    assert autofix.current_env(env)["DAILY_QUOTA"] == "0"
+    assert autofix.current_env(env)["MIN_SCORE"] == "65"
+
+
 def test_fix_settings_dry_run_changes_nothing(tmp_path):
     env = tmp_path / ".env"
     env.write_text("MIN_SCORE=30\n")
