@@ -1,10 +1,15 @@
-"""Invocation shared by text-only Codex jobs. Callers supply the prompt on stdin."""
+"""Sandboxed Codex jobs. Callers supply the prompt on stdin in a private cwd."""
 import os
 
+RESEARCH_ANSWER = 'answer.txt'
 
-def command(model: str = '') -> list[str]:
+
+def command(model: str = '', *, web: bool = False) -> list[str]:
     cmd = ['codex', 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
-           '--sandbox', 'read-only', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}']
+           '--sandbox', 'read-only', '-c', 'mcp_servers={}', '-c',
+           'web_search="live"' if web else 'web_search="disabled"']
+    if web:
+        cmd.extend(['--output-last-message', RESEARCH_ANSWER])
     for feature in ('shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent',
                     'browser_use', 'computer_use', 'view_image'):
         cmd.extend(['--disable', feature])

@@ -1,9 +1,12 @@
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from common.llm import CodexCLIClient
 from common.models import Profile, Settings
 from leads import mail, store
+from sites_bot.replies import Mail
 
 
 def _settings(tmp_path, **over):
@@ -120,6 +123,32 @@ def test_answer_falls_back_to_a_draft_when_sending_fails(tmp_path, monkeypatch):
     assert len(sent) == 1 and len(drafted) == 1
     saved = store.load(settings)[lead["id"]]
     assert saved["state"] == "needs_you" and saved["via"] == "imap"
+
+
+def test_codex_timeouts_leave_mail_leads_failed_without_more_model_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    attempts = 0
+
+    def timeout(cmd: list[str], *, timeout: int, **kwargs: str | bool | dict[str, str]) -> subprocess.CompletedProcess[str]:
+        nonlocal attempts
+        attempts += 1
+        raise subprocess.TimeoutExpired(cmd, timeout, stderr="synthetic-private-mail-body")
+
+    def unexpected_delivery(message: Mail, text: str) -> str:
+        pytest.fail("No reply should be sent or drafted without a model response")
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    settings = _settings(tmp_path, llm_timeout_s=17)
+    leads = [_lead(key=f"k{i}", text="synthetic-private-mail-body") for i in range(3)]
+    transport = mail.Transport("me@example.test", "imap", lambda lead: lead["text"],
+                               unexpected_delivery, unexpected_delivery)
+
+    counts = mail.answer_waiting(settings, Profile(), CodexCLIClient(settings), transport, leads, 3, False)
+
+    assert counts["failed"] == 3 and counts["answered"] == counts["needs_you"] == 0
+    assert attempts == 2
+    assert "synthetic-private-mail-body" not in caplog.text
 
 
 def test_answer_never_replies_to_assessments_or_board_notifications(tmp_path, monkeypatch):

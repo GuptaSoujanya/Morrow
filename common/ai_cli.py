@@ -1,22 +1,14 @@
-"""Ask the claude or kiro command line for a piece of writing, with web search on.
+"""Writing providers for Daily Flow (Codex) and standalone CLI/API callers.
 
-The morning pipeline uses this to write the day's study notes and the briefing
-agents' files. The CLI only gets web tools; it answers on stdout and the pipeline
-checks the text before writing any file, so a bad answer never lands on disk.
-
-    PIPELINE_AI_CLI=both|claude|kiro   (default: both; the briefing agents then ask claude
-                                        and kiro and merge the two answers, see team())
-
-A text-only ask (web=False: onboarding, practice papers) can also go to the
-OpenAI-compatible model of LLM_BACKEND=openai, when it is asked for by name or no CLI
-is installed. It gets no web tools, so web research still needs claude or kiro.
-    PIPELINE_AI_TIMEOUT_S=1800    (seconds one answer may take; web research can be slow)
+Web-enabled Codex jobs get native search, not shell or MCP tools. API model
+requests and all web=False requests remain text-only.
 """
 
 from contextlib import ExitStack
 from dataclasses import replace
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -30,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 TIMEOUT_S = int(os.getenv("PIPELINE_AI_TIMEOUT_S") or 1800)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CLAUDE_LOGIN = re.compile(
+    r"^(?:Error: )?(?:Not logged in|Login expired)[ ·.]+Please run /login\.?[ \t]*$", re.M | re.I,
+)
 # Installed by the pipeline CLI so its worker threads share a stop request.
 # Dashboard preparation supplies its own event instead.
 shutdown_event = None
@@ -46,6 +41,12 @@ class QuotaError(AIError):
     """The CLI stopped because the model's session or usage limit was hit; wait, do not retry per job."""
 
 
+class ClaudeSignInError(AIError):
+    def __init__(self) -> None:
+        super().__init__("Claude Code is not signed in or its login expired. Run `claude auth login` "
+                         "or interactive `/login` in the same runtime, then retry.")
+
+
 def chosen_cli(wanted: Optional[str] = None, web: bool = True) -> str:
     """The assistant to use: the one asked for, else claude, else kiro-cli.
 
@@ -53,6 +54,8 @@ def chosen_cli(wanted: Optional[str] = None, web: bool = True) -> str:
     as "openai", or when neither CLI is installed.
     """
     wanted = (wanted or os.getenv("PIPELINE_AI_CLI") or "").strip().lower()
+    if wanted == "codex":
+        return "codex" if shutil.which("codex") else ""
     if wanted == "both":
         wanted = ""
     if wanted == "openai":
@@ -87,6 +90,8 @@ def command_for(cli: str, prompt: str, web: bool = True) -> List[str]:
 
     Kiro takes the prompt as an argument; claude reads it on stdin (see ask).
     """
+    if cli == "codex":
+        return codex_cli.command(web=web)
     if cli == "kiro":
         trust = "--trust-tools=web_search,web_fetch" if web else "--trust-tools="
         return ["kiro-cli", "chat", "--no-interactive", trust, prompt]
@@ -116,11 +121,13 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
         cancel_event = shutdown_event
     if cancel_event is not None and cancel_event.is_set():
         raise AIError('AI preparation was cancelled')
-    # Codex and the API model are explicit text-only choices, not research agents.
-    chosen = cli if cli in ('codex', 'openai') and not web else chosen_cli(cli, web=web)
+    # An explicit API request can carry its model settings outside the environment.
+    chosen = cli if cli == 'openai' and not web else chosen_cli(cli, web=web)
     if not chosen:
+        if (cli or os.getenv('PIPELINE_AI_CLI', '')).strip().lower() == 'codex':
+            raise AIError('Codex CLI (codex) was not found on PATH.')
         if web:
-            raise AIError("this step searches the web, which needs Claude Code (claude) or Kiro CLI (kiro-cli) "
+            raise AIError("this step searches the web, which needs a research CLI (codex, claude or kiro-cli) "
                           "on PATH; the LLM_BACKEND=openai model has no web tools")
         raise AIError("no AI assistant: install Claude Code or Kiro CLI, or set LLM_BACKEND=openai and LLM_MODEL "
                       "(or PIPELINE_AI_CLI names a missing one)")
@@ -128,11 +135,15 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
     if chosen == 'openai':
         return _ask_api(prompt, timeout_s, settings, cancel_event)
     with ExitStack() as resources:
+        answer_file = None
+        cmd = command_for(chosen, prompt, web)
         if chosen == 'codex':
             cwd = resources.enter_context(tempfile.TemporaryDirectory(prefix='morrow-codex-'))
-            cmd, env = codex_cli.command(), codex_cli.environment()
+            env = codex_cli.environment()
+            if web:
+                answer_file = Path(cwd) / codex_cli.RESEARCH_ANSWER
         else:
-            cmd, env, cwd = command_for(chosen, prompt, web), None, None
+            env, cwd = None, None
         if chosen == 'kiro':
             stdin = subprocess.DEVNULL
         else:
@@ -144,15 +155,31 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
             stdin.seek(0)
         try:
             spawn = os_compat.popen_group if OWN_PROCESS_GROUP else subprocess.Popen
-            proc = spawn(os_compat.command(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            proc = spawn(os_compat.command(cmd), stdin=stdin, stderr=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL if answer_file else subprocess.PIPE,
                          text=True, encoding='utf-8', cwd=cwd, env=env)
         except OSError as exc:
             raise AIError("%s could not be started: %s" % (chosen, exc)) from exc
         stdout, stderr = _wait_for_answer(proc, chosen, timeout_s, cancel_event)
+        if answer_file is not None and proc.returncode == 0:
+            # Do not accept a search transcript or diagnostic as study material.
+            try:
+                stdout = answer_file.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                raise AIError('Codex did not produce a readable final answer.') from None
     out = _ANSI.sub("", stdout or "").strip()
-    if proc.returncode != 0 or not out:
+    failed = proc.returncode != 0 or not out
+    if chosen == "claude" and (
+        _CLAUDE_LOGIN.fullmatch(out)
+        or (failed and (_CLAUDE_LOGIN.search(out) or _CLAUDE_LOGIN.search(_ANSI.sub("", stderr or "").strip())))
+    ):
+        raise ClaudeSignInError()
+    if failed:
         if chosen == 'codex':
             # CLI diagnostics can echo the prompt. Never log or propagate them.
+            if proc.returncode and re.search(r'^ERROR: [^\n]*(?:usage limit|rate[_ -]?limit|out of quota)',
+                                             stderr or '', re.I | re.M):
+                raise QuotaError('Codex usage limit reached.')
             raise AIError('Codex returned no usable answer; check codex login status and usage.')
         from .llm import note_out_of_quota
 

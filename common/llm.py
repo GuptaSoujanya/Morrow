@@ -14,7 +14,9 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import codex_cli, os_compat
@@ -283,16 +285,21 @@ class KiroCLIClient(ClaudeCLIClient):
 class CodexCLIClient(LLMClient):
     """Use an existing Codex login for text completions, not as a browser agent."""
 
+    _TIMEOUT_LIMIT = 2
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self.quota_exhausted = False
+        self._timeouts = 0
+        self._state_lock = Lock()
 
     def available(self) -> bool:
         return shutil.which("codex") is not None
 
     def complete_json(self, prompt: str, schema_hint: str) -> Optional[Dict[str, Any]]:
-        if self.quota_exhausted:
-            return None
+        with self._state_lock:
+            if self.quota_exhausted or self._timeouts >= self._TIMEOUT_LIMIT:
+                return None
         request = f"{prompt}\n\nRequired JSON shape:\n{schema_hint}\nReply with one JSON object only."
         # Keep resume text off argv, and the checkout (including .env) out of the working directory.
         try:
@@ -301,14 +308,23 @@ class CodexCLIClient(LLMClient):
                                         text=True, encoding="utf-8",
                                         capture_output=True, cwd=cwd, env=codex_cli.environment(),
                                         timeout=self.settings.llm_timeout_s)
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            with self._state_lock:
+                self._timeouts += 1
+                limit_reached = self._timeouts == self._TIMEOUT_LIMIT
+            logger.warning("Codex CLI did not complete (%s)", type(error).__name__)
+            if limit_reached:
+                logger.warning("Codex CLI timeout limit reached; skipping further calls on this client")
+            return None
+        except OSError as error:
             logger.warning("Codex CLI did not complete (%s)", type(error).__name__)
             return None
         if result.returncode:
             # stderr can echo the whole input. Never log it or treat it as an answer.
             for line in result.stderr.splitlines():
                 if line.startswith("ERROR:") and _OUT_OF_QUOTA.search(line):
-                    self.quota_exhausted = True
+                    with self._state_lock:
+                        self.quota_exhausted = True
                     logger.warning("Codex CLI usage limit reached; skipping further calls on this client")
                     return None
             logger.warning("Codex CLI exited with code %s; check `codex login status` and CLI version",
@@ -560,6 +576,8 @@ class NullClient(LLMClient):
 
 
 def build_client(settings: Settings) -> LLMClient:
+    if os.environ.get("MORROW_DAILY_CODEX") == "1" and settings.llm_backend != LLMBackend.CODEX_CLI:
+        settings = replace(settings, llm_backend=LLMBackend.CODEX_CLI, llm_model="")
     if settings.llm_backend == LLMBackend.NONE:
         return NullClient()
 
