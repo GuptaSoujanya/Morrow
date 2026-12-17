@@ -24,7 +24,8 @@ Every feature, command and setting in detail. For the short version, see the [RE
      [Resume study notes](#resume-study-notes), [The course](#the-course-prepforge), [DSA practice and the code runner](#dsa-practice-and-the-code-runner),
      [AI practice papers and weekly exams](#ai-practice-papers-and-weekly-exams), [Progress, streaks, XP and badges](#progress-streaks-xp-and-badges),
      [Saved research library](#saved-research-library)
-   - Running and watching: [Daily report](#daily-report), [The morning pipeline](#the-morning-pipeline),
+   - Running and watching: [Daily report](#daily-report), [Excel application tracker](#excel-application-tracker-optional),
+     [The morning pipeline](#the-morning-pipeline),
      [Action inbox](#action-inbox), [Connections and browser sessions](#connections-and-browser-sessions),
      [Activity dock](#activity-dock-live-logs-browser-previews-and-stop), [Launchpad, Insights, Reports, Data hub, Preferences](#launchpad-insights-reports-data-hub-and-preferences),
      [Alerts and run logs](#telegram-alerts-and-run-logs)
@@ -45,7 +46,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | Area | Feature | Where |
 |---|---|---|
 | **Learn** | A 90-day study plan cut from the PrepForge interview course (DSA, system design, full stack, ML/GenAI, behavioural), one day at a time, with the day's course sections quoted in full | `python3 -m pipeline learn`, dashboard **Learning** |
-| | Daily briefings researched on the web by the `claude` and `kiro` CLIs: today's goal, a system-design deep dive, 5 papers, tech news, companies hiring | `python3 -m pipeline`, `user/research/daily/<date>/` |
+| | Daily briefings researched with Codex CLI's built-in web search: today's goal, a system-design deep dive, 5 papers, tech news, companies hiring | `python3 -m pipeline`, `user/research/daily/<date>/` |
 | | Resume-topic notes: what your own resume says you know, turned into study material | `research:resume` stage |
 | | DSA practice: 22 topics, a 72-problem sheet, an in-browser code runner (Python, JavaScript, C++) in an OS sandbox, AI-generated daily papers and weekly exams | dashboard **Learning** |
 | | Progress that survives restarts: course chapters read, documents read, DSA days, plan days; streaks, XP, a year heatmap and badges | `user/memory/learning.json`, dashboard **Learning > Progress** |
@@ -82,7 +83,8 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | **zsh** (macOS, Linux) | the `morrow` launcher; Windows uses `scripts\morrow.cmd` |
 | **Google Chrome** | all bots (ChromeDriver is fetched by `webdriver-manager`; Edge also works) |
 | **Node 22.19+** | the dashboard (`npm start`) and the browser agent (`npx @playwright/mcp`) |
-| **`claude` CLI** signed in | the default LLM backend (no API key needed); briefings, profile agent, browser agent, LinkedIn writer. `kiro-cli` is optional and used alongside it. Without either, `LLM_BACKEND=openai` runs the rest on a free model ([FREE_MODEL.md](FREE_MODEL.md)). |
+| **`codex` CLI** on `PATH` and signed in | Daily Flow research and text tasks. Run `codex login` as the same user and in the same environment as the pipeline or dashboard. |
+| **`claude` CLI** signed in | Default text backend for standalone commands; also used by the standalone profile agent, browser agent and LinkedIn writer. For standalone text tasks, `kiro-cli` or an [OpenAI-compatible model](FREE_MODEL.md) are alternatives. |
 | **GitHub CLI (`gh`)** signed in | `scripts/setup_user.sh` creates your private data repo |
 | **tectonic** (`brew install tectonic`) | compiling the LaTeX resume (`pdflatex` or `xelatex` also work) |
 | **Docker Desktop** | optional: one container per site, and the accounts mode API |
@@ -183,7 +185,7 @@ manually started server with Ctrl+C in its terminal; the launcher manages only i
 |---|---|
 | **Launchpad** (`#/overview`) | 7/14/30-day and all-time metrics, activity graph, recent attempts, shortcuts to every agent, follow-ups, saved flow progress, CSV export |
 | **Bot Crew** (`#/bots`) | 18 agents with search and filters: applications (naukri, hirist, instahyre, cutshort, wellfound, company sites), profile updates (naukri, linkedin, hirist, instahyre, cutshort, wellfound), writers (linkedin post, cold email, resume), research (learn, brief, resume notes). Run one, or select up to 8 and **Run selected**. **Run in background** hides the Chrome windows. |
-| **Flows** (`#/pipeline`) | Today's pipeline checkpoint refreshed every 5 s, **Resume workflow**, **Retry this stage**, full run or one group or stage, CLI choice, agent concurrency, date |
+| **Flows** (`#/pipeline`) | Today's pipeline checkpoint refreshed every 5 s, **Resume workflow**, **Retry this stage**, full run or one group or stage, agent concurrency, date |
 | **Action inbox** (`#/todo`) | Every question the bots could not answer and every blank fact in your profile, answered in place |
 | **Applications** (`#/records`) | The ledger: search, discovered jobs vs attempts, filter by board, outcome and date, sort by score |
 | **Outreach** (`#/reach-out`) | The [outreach round](#outreach-email-and-linkedin), refreshed every 8 s: emails and LinkedIn requests today against their limits, the Gmail and LinkedIn sign-ins, **Plan today**, **Preview LinkedIn** and **Run now**, everyone contacted with where they stand and the message they were sent, and every company email with a Gmail link |
@@ -243,7 +245,7 @@ python3 -m pipeline [run|continue|status|learn|check|onboard] [options]
 | Command | Does |
 |---|---|
 | `run` (default) | Run today's stages, skipping the ones already done; failed ones are retried |
-| `continue` | Same as `run` |
+| `continue` | Resume the saved stage selection, or start the Daily Flow if there is no plan yet |
 | `status` | Print today's checkpoint (stages, attempts, board profiles, applications) |
 | `learn` | Only the study-day stage; with `--done`, mark today's study day finished |
 | `check` | Check the day's study material (90-day plan, course links, resume notes, briefing files, links); exits 3 when something is missing or broken |
@@ -255,8 +257,8 @@ python3 -m pipeline [run|continue|status|learn|check|onboard] [options]
 | `--only STAGE` | run only this stage or group; repeatable (`--only learn --only brief`) |
 | `--skip STAGE` | leave this stage or group out; repeatable |
 | `--redo` | run the `--only` stages again even when done today |
-| `--dry-run` | pass `--dry-run` to every bot and record nothing |
-| `--cli both\|claude\|kiro` | which AI CLI the briefing agents use (default both: both draft, claude merges; `PIPELINE_AI_CLI`) |
+| `--dry-run` | preview the bots without completing checkpoints; skip diagnostics, autofix and workbook writes |
+| `--cli codex` | Daily Flow uses Codex even if you omit the flag. Legacy `--cli both`, `--cli claude` and `--cli kiro` are accepted for compatibility and all select Codex. |
 | `--agents N` | briefing agents at the same time (default 6, all of them) |
 | `--bots N` | sites at the same time, each in its own process and Chrome profile (default: every site at once; `1`: one after another; `PIPELINE_BOTS`) |
 | `--containers` | every site in its own Docker container (`PIPELINE_CONTAINERS=1`) |
@@ -265,7 +267,7 @@ python3 -m pipeline [run|continue|status|learn|check|onboard] [options]
 | `--done` | with `learn`: mark the day finished |
 
 Stage names: `learn`, `profile:naukri`, `profile:linkedin`, `profile:<board>`, `apply:naukri`,
-`apply:<board>` (one per board in `PLATFORMS`), `research:resume`, `brief:goal`, `brief:system-design`,
+`apply:<board>` (one per board in `PLATFORMS`), `apply:careers`, `diagnose`, `tracker`, `research:resume`, `brief:goal`, `brief:system-design`,
 `brief:papers`, `brief:tech-news`, `brief:companies`. Group names for `--only` / `--skip`: `profile`,
 `apply`, `research`, `brief`, `learn`.
 
@@ -425,11 +427,28 @@ browser agent; `--dry-run` signs in, opens the profile and stops. It has no `--h
 
 | Command | Does |
 |---|---|
-| `docker compose build` | the one image every container uses (Chromium, Xvfb, noVNC, claude CLI, Playwright MCP) |
+| `docker compose build` | the one image every container uses (Chromium, Xvfb, noVNC, Codex CLI, Claude Code, Playwright MCP) |
 | `python3 -m pipeline run --containers` | every site at once, each in its own container, screens side by side in `user/docker/watch.html` |
 | `docker compose run --rm --service-ports hirist docker/login.sh` | sign in to one site inside its container, watched at http://localhost:6083/vnc.html |
 | `docker compose run --rm --service-ports hirist python3 -m hirist_bot --dry-run` | one bot in its container |
 | `docker compose run --rm --service-ports bots python3 -m pipeline run --bots 4` | the older all-in-one container (screen on :6080) |
+
+#### Codex login in Docker
+
+After building the image, opt in to Codex for Daily Flow tasks that run inside Docker. From the repo
+root, run these commands using the same Compose project as your lanes:
+
+```bash
+docker compose run --rm --entrypoint codex hirist login --device-auth
+docker compose run --rm --entrypoint codex hirist login status
+```
+
+Follow the printed link and enter the one-time code in your browser. Device-code login must be
+[allowed for your ChatGPT account or workspace](https://developers.openai.com/codex/auth#login-on-headless-devices).
+`--entrypoint codex` skips the container's virtual screen startup. The `codex-home` named volume at
+`/home/bot/.codex` is shared by all lanes and `bots` in this Compose project, so one sign-in survives
+`--rm` and image rebuilds. Removing the volume clears that login. No host Codex credentials are
+copied or mounted; don't put them in the repo or `.env`. Standalone Claude commands are unchanged.
 
 Watch ports: naukri 6081, linkedin 6082, hirist 6083, instahyre 6084, cutshort 6085, wellfound 6086,
 all at `http://localhost:<port>/vnc.html`.
@@ -474,7 +493,11 @@ period, relocation willingness.
 
 ### LLM backend
 
-Job scoring, screening answers, profile text and tailoring use an LLM. By default it shells out to the
+Daily Flow uses Codex CLI both for research and for model tasks such as job scoring, screening answers,
+profile text and resume tailoring. If Codex is unavailable, Daily Flow doesn't fall back to Claude.
+Browser takeover and code autofix are still being migrated; neither is part of Codex's read-only research session.
+
+For standalone commands, job scoring, screening answers, profile text and tailoring use the configured LLM. By default it shells out to the
 `claude` CLI, so **no API key is required**. `LLM_BACKEND=kiro-cli` uses the kiro CLI instead,
 `LLM_BACKEND=anthropic` (with `ANTHROPIC_API_KEY`) the SDK, and `LLM_BACKEND=none` runs on lexical
 scoring alone, in which case any screening question not already in the answer cache makes the bot skip
@@ -487,8 +510,8 @@ falls back to it when neither CLI is installed. A screenshot goes with each page
 request; a model that refuses images gets the page text from then on. A rate limit (HTTP 429) or a
 server error is asked again up to three times, waiting what `Retry-After` says (at most 30 seconds). A
 limit that persists, a refused key, a 404 or an unreachable server stops this backend for the rest of the
-run, and never stops the Claude browser agent. The browser agent and web research still need Claude
-Code or Kiro. [FREE_MODEL.md](FREE_MODEL.md) is the step-by-step setup for people without a Claude or Kiro
+run, and never stops the standalone Claude browser agent. This API backend doesn't provide web research.
+[FREE_MODEL.md](FREE_MODEL.md) is the step-by-step setup for people without a Claude or Kiro
 subscription, and `python3 -m common.model_check` (Preferences > Connections & maintenance > **Check AI model** in the dashboard) checks
 that the configured model answers, including one request as long as a job-ranking call.
 
@@ -507,8 +530,8 @@ prepare screening answers. If an earlier provider failed, choose Codex and **Rea
 the saved PDF does not need to be uploaded again. Saving job preferences with Codex also sets
 `LLM_BACKEND=codex-cli` for job scoring. `LLM_MODEL` is
 optional. Use a current Codex CLI (tested with 0.172.0); the adapter uses `codex exec` in an
-ephemeral, read-only session. The shared text backend does not select the installer,
-browser/profile agents or research pipeline. Leave `PIPELINE_AI_CLI` unchanged.
+ephemeral, read-only session. This standalone backend setting doesn't select the installer,
+browser/profile agents or Daily Flow provider.
 
 ### Applying on Naukri
 
@@ -830,7 +853,7 @@ explicit `--limit`) but do not spend Naukri's native quota.
 
 ### Browser agent: Claude Code takes over a stuck site
 
-When a site beats the scripted filler (an odd dropdown, a Workday step with no visible resume upload, a
+In standalone runs, when a site beats the scripted filler (an odd dropdown, a Workday step with no visible resume upload, a
 "Save and Continue" that does not move on), `BROWSER_AGENT=true` hands that open page to **Claude
 Code**, signed in with your local `claude` login, as a browser agent:
 
@@ -854,6 +877,13 @@ Code**, signed in with your local `claude` login, as a browser agent:
 It is used at most `BROWSER_AGENT_LIMIT` times a run, for up to `BROWSER_AGENT_TIMEOUT_S` seconds and
 `BROWSER_AGENT_BUDGET_USD` each, and never on a page that stopped at a captcha or after a Submit click.
 `python3 -m sites_bot.browser_agent --url ... --task "..."` gives it any page and any task by hand.
+
+If Claude Code reports `Not logged in · Please run /login`, the browser agent stops launching Claude
+Code for the rest of that bot process. Run `/login` in Claude Code under the same local account as the
+bot, then start a fresh bot process. Signing in while the old process is running does not unblock it,
+and restarting without signing in does not fix the login. This is separate from employer-site sign-in,
+usage limits, and timeouts. An interrupted submission without a report stays marked uncertain even
+after restart: check the application page or Sent folder and resolve the saved attempt before retrying.
 
 ### Other job boards: Hirist, Instahyre, Cutshort, Wellfound
 
@@ -945,7 +975,8 @@ forbidden path (`.env`, `user/`, the dashboard, `.git`) touched, or every file t
 committed. `AUTOFIX=false` keeps the stage as a report of what would change (`--dry-run` for one run),
 written to `autofix.dry-run.md` so the record of a real run is never replaced;
 `--no-settings`, `--no-answers`, `--no-code` leave one kind alone; `--timeout 3600` (or `AUTOFIX_TIMEOUT_S`) bounds the CLI.
-In the pipeline it is the `autofix` stage, right after `diagnose`. If a CLI hangs, look at the proxy
+Autofix is not part of the default Daily Flow. The coding CLI choices above apply to standalone autofix,
+not to Daily Flow's `--cli` flag. A pipeline preview skips autofix entirely. If a CLI hangs, look at the proxy
 variables the report names (`ANTHROPIC_BASE_URL` and the like): a stale one in the shell that started
 Morrow stops the CLI from reaching its model.
 
@@ -967,7 +998,7 @@ Morrow stops the CLI from reaching its model.
 
 ### Outreach: email and LinkedIn
 
-Off until `OUTREACH=true`. Then `outreach` is the morning pipeline's last stage, after
+Off until `OUTREACH=true`. Then `outreach` runs before the final reports, after
 `research:companies`, and the **Outreach** page (or **Bot Crew → Email & LinkedIn outreach**) runs a round by hand. A round runs on
 weekdays only (`OUTREACH_WEEKDAYS_ONLY`) and has three parts:
 
@@ -1025,6 +1056,42 @@ in today, with its quotes; every judgement and cover letter; cold-email drafts; 
 comes from the database and the files under `user/`. Read it in the dashboard's **Reports** page or with
 `python3 -m common.report --print`.
 
+### Excel application tracker (optional)
+
+From the repo root, install the tracker dependency once in the existing venv. The base install does
+not need it:
+
+```bash
+venv/bin/python -m pip install -r requirements-tracker.txt
+```
+
+The live Daily Flow refreshes the cumulative tracker last. To export it separately, use
+`venv/bin/python -m outreach_tracker`. It writes
+`user/reports/application-tracker.xlsx` by default, using the configured `REPORT_DIR` if it differs.
+Use `venv/bin/python -m outreach_tracker --date today` (or `--date YYYY-MM-DD`) for a separate
+`application-tracker-YYYY-MM-DD.xlsx` containing only that local calendar day's attempts and saved
+Diagnose report. This does not change the full-history workbook.
+Add `--research-emails` to a dated export to look up missing public hiring emails for that day's
+companies using the configured research provider. Verified results are saved in company research
+and fill blank email/source pairs; existing contacts are not overwritten. No messages are sent.
+To save it elsewhere, run `venv/bin/python -m outreach_tracker --output path/to/tracker.xlsx`.
+Close the workbook in Excel before rerunning the export.
+
+The **Applications** sheet has a filterable date column, one row per saved attempt, and LinkedIn
+DM drafts for confirmed submissions. Application status reflects the ledger, not employer responses.
+The per-row Diagnose status is a suggestion based on the attempt; the **Diagnose summary** sheet shows
+separate advice from the saved report, which doesn't assign advice to individual applications.
+Set the **Outreach status** yourself after you send a DM or get a reply. Refreshing preserves your
+statuses, notes, contact edits and drafts. Missing or unverified email addresses are left blank.
+The tracker does not send any messages. Keep the workbook private.
+
+**Job ID** and **Apply URL** are the saved listing reference and link, not necessarily an employer
+requisition. An amber **Job ID** and **Board only** reference mean no employer posting has been
+verified for that row. Use **Employer Job URL** for the verified careers listing and **Employer Job ID**
+for an ID published by that portal; a verified listing may not publish an ID. **Match score** is the last score stored for the job, not
+necessarily the score at application time. Light green means 75–100, light yellow means 50–<75,
+light red means below 50, and no fill means unscored. These colors are not hiring odds.
+
 ### LinkedIn: one post a day
 
 `linkedin_bot` finds a fresh article on your topics (`LINKEDIN_TOPICS`, else the topics in
@@ -1065,8 +1132,8 @@ lives in the tuples at the top of `linkedin_bot/publisher.py`, in the order they
 
 ### The morning pipeline
 
-`python3 -m pipeline` runs the day in this order: `learn` (today's study day) first, then every site as
-its own **lane** (its profile stage, then its apply stage) with all lanes running at the same time by
+`python3 -m pipeline` starts `learn` (today's study day) alongside the site **lanes**.
+Each job board reads its inbox, updates its profile, then runs native applications. Lanes run concurrently by
 default (`--bots N` caps it; `--bots 1` is one after another), while the AI agents run next to them
 (`--agents N` at a time): `research:resume` and the five briefing agents. Each stage runs as its own
 `python3 -m <bot>` process with its own Chrome profile: Naukri and LinkedIn keep theirs, each board gets
@@ -1074,8 +1141,23 @@ default (`--bots N` caps it; `--bots 1` is one after another), while the AI agen
 whenever Connections confirms a newer sign-in to that board there. Each line of a lane's output is
 prefixed with the site.
 
-After every lane and agent has finished, the final stages run in turn: the funnel audit, its fixes and
-company research, and with `OUTREACH=true`, [outreach](#outreach-email-and-linkedin) last.
+The native target is **100 confirmed board applications per local day**, split across Naukri and
+the configured boards. Each board subtracts its confirmations already in the ledger. Account quotas,
+configured limits, platform restrictions, sign-in and the supply of matching jobs can leave a shortfall;
+the runner does not move unused slots to another board. Startup direct apply is separate (`python3 -m startup_bot`).
+
+After every lane and research worker releases its browser, `apply:careers` runs on the host. With
+`EXTERNAL_APPLY=true` it targets **5–10 confirmed company-site applications**, counting today's prior
+confirmations toward the cap of 10. Only eligible pending roles on supported sites are attempted;
+`EXTERNAL_APPLY_LIMIT`, the run window and model availability can reduce the count below five.
+A finished stage is not proof that the target was reached. Live applies cannot be backdated.
+
+Browser-based mail (if configured), `research:companies` and optional [outreach](#outreach-email-and-linkedin)
+follow careers. `diagnose` audits the results, then `tracker` refreshes `application-tracker.xlsx`, even
+when an earlier board failed. Install the optional workbook dependencies from `requirements-tracker.txt`;
+if export fails, fix the dependency or file access and retry `--only tracker` without reapplying.
+A full continuation refreshes its selected reports after retried work. A stage-only retry does not
+launch unselected stages; include `--only diagnose --only tracker` if you also want updated reports.
 
 The writing stages are described in [The 90-day study plan](#the-90-day-study-plan),
 [Daily briefings](#daily-briefings) and [Resume study notes](#resume-study-notes). A stage that exits
@@ -1099,11 +1181,12 @@ stage is done the day is marked **DONE** and another run that day only prints th
 (`docker-compose.yml` has one service per site). Each container has its own Chromium, virtual screen and
 Chrome profile in `user/docker/browser/`, and its screen is shown at `http://localhost:<port>/vnc.html`;
 the pipeline opens `user/docker/watch.html` with every screen side by side. The pipeline itself stays on
-your Mac, so the briefing agents still use claude and kiro and only one process writes `user/memory/`. The
+the host, where the briefing agents use Codex and only one process writes `user/memory/`. The
 containers share the ledger through the mounted repo (`LEDGER_JOURNAL_MODE=DELETE`). A macOS Chrome
 profile does not open in Linux Chromium, so sign in once per site in its container with
-`docker/login.sh`. The claude CLI in the containers needs `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`
-on your Mac) or `ANTHROPIC_API_KEY`; kiro-cli is not in the image.
+`docker/login.sh`. Site sign-in is separate from Codex login. For stages that use Codex inside a
+container, follow [Codex login in Docker](#codex-login-in-docker); host briefings still need a separate
+host Codex login.
 
 ### The 90-day study plan
 
@@ -1136,7 +1219,7 @@ which is why they wait for `learn`.
 The dashboard's **Learning > Today** page shows the day as a checklist (course lesson, DSA topic,
 research reading, each "N / M complete"), a streak counter, the week strip, a stepped lesson (concept,
 worked example, practice questions with **Reveal approach & Python solution**) and the DSA roadmap.
-`--cli claude|kiro` or `PIPELINE_AI_CLI` picks the CLI that writes the week; `PIPELINE_AI_TIMEOUT_S`
+Codex writes the week in Daily Flow; `PIPELINE_AI_TIMEOUT_S`
 (1800) bounds one answer. A week the CLI writes short of a day is rejected and nothing is saved.
 
 ### Daily briefings
@@ -1153,11 +1236,9 @@ Flows) research the day on the web and write `user/research/daily/<date>/`:
 | `05-companies.md` | 1 graph, 5 links | 6 to 8 companies hiring for your focus in your location or remote: what they build, the stack, the role that fits, a recent post, the careers link; a mindmap and talking points |
 | `README.md` | | every agent's status and file, a 90-day progress pie, a stages chart, an applications-per-day chart; rewritten after every agent finishes |
 
-Each agent is a claude + kiro bridge: both CLIs get the same brief at once and search the web on their
-own, each draft is checked (the graphs and links above, real URLs, papers no older than the window,
-markdown only, no emojis), and claude merges the good drafts into one file, keeping the strongest and
-newest items and dropping duplicates and unconfirmed links. If one CLI fails the other's draft is used;
-`--cli claude` or `--cli kiro` uses one. A draft that fails its checks is not written, so the stage
+Each Daily Flow agent uses Codex's built-in web search in a read-only session. The pipeline checks
+the resulting draft for the graphs and links above, real URLs, recent papers, Markdown and no emojis.
+A draft that fails its checks is not written, so the stage
 stays failed and is retried on the next run. `{focus}` and `{location}` in the briefs come from
 `persona.yaml`. `user/research/TODAY.md` always links the newest day. The files also show up in the
 **Saved library** and on the Today page ("Saved briefings & research tools").
@@ -1499,7 +1580,7 @@ alias for `all`. This example changes no defaults and requires no live run or la
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_BACKEND` | claude-cli | `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `openai`, `none` |
+| `LLM_BACKEND` | claude-cli | Standalone text backend: `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `openai`, `none`. Daily Flow uses Codex. |
 | `LLM_MODEL` | empty | the backend's default model; required for `openai` |
 | `LLM_BASE_URL` | empty | `openai` only: the server up to `/v1`, e.g. `http://localhost:11434/v1`; empty is OpenAI |
 | `LLM_TIMEOUT_S` | 90 | per call |
@@ -1545,7 +1626,7 @@ alias for `all`. This example changes no defaults and requires no live run or la
 | `PLATFORMS` | hirist,instahyre | boards for `sites_bot.platforms` and the pipeline (`cutshort`, `wellfound` too) |
 | `PLATFORM_LIMIT` | 100 (code default 10) | applications per board per run; also caps the startup shortlist; `all` removes the configured cap, but an explicit `--limit` still applies |
 | `COLD_EMAIL_LIMIT` | 10 | drafts per run |
-| `OUTREACH` | false | the outreach round, as the pipeline's last stage |
+| `OUTREACH` | false | run outreach after company research and before the final reports |
 | `OUTREACH_SEND_EMAIL` | false | send the round's emails from your Gmail instead of leaving drafts |
 | `OUTREACH_EMAILS_PER_DAY` | 15 | emails sent a day; with sending off, companies drafted in a round |
 | `OUTREACH_EMAIL_GAP_S` | 120 | seconds between two sends, varied by half either way |
@@ -1554,7 +1635,7 @@ alias for `all`. This example changes no defaults and requires no live run or la
 | `OUTREACH_PEOPLE_PER_COMPANY` | 3 | people per company: HR, and from two on one lead in the job's team |
 | `OUTREACH_WITHDRAW_AFTER_DAYS` | 21 | a request pending this long is withdrawn |
 | `OUTREACH_WEEKDAYS_ONLY` | true | no round on Saturday or Sunday |
-| `PIPELINE_AI_CLI` | both | `both`, `claude`, `kiro` |
+| `PIPELINE_AI_CLI` | both | Legacy research preference for standalone callers. It doesn't override Codex in Daily Flow. |
 | `PIPELINE_AI_TIMEOUT_S` | 1800 | per agent call |
 | `PIPELINE_AI_MODEL` | empty | model for the pipeline's CLI calls |
 | `PIPELINE_BOTS` | all | lanes at once |
@@ -1706,7 +1787,8 @@ inside `morrow-api/`. The security audit harness in `hunt/` wrote its last dispo
 | "Daily quota expired" or "There was an error while processing your request" | Naukri's day is over; the run stops and those jobs are retried next run |
 | launchd job never runs | the checkout is under Desktop/Documents/Downloads; move it or grant access (see `scripts/profile_update_status.sh`) |
 | Tailoring fails | needs a `.tex` resume and a LaTeX compiler on `PATH` (`brew install tectonic`) |
-| Browser agent or briefings fail at once | `claude` (and optionally `kiro-cli`) must be on `PATH` and signed in; Node for `npx` |
+| Daily Flow briefings fail at once | Check that `codex` is on `PATH` and run `codex login status` as the user and in the environment that launches the flow. If signed out, run `codex login` there. |
+| Standalone browser agent fails at once | `claude` must be on `PATH` and signed in; Node is required for `npx`. |
 | A profile section is reported "not on page" | read `python3 -m common.profile_record --board <name>`; fill the named field in `profile.yaml` |
 | Dashboard port busy | `morrow start` reports the occupied port. Use `morrow start --port 8116` for another port, stop this launcher's dashboard with `morrow stop`, or stop an unrelated server through its own terminal or service manager. |
 | Docker containers cannot sign in | a macOS Chrome profile does not open in Linux; `docker/login.sh` once per site |

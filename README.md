@@ -58,11 +58,15 @@ Open the onboarding address above. Use `venv\Scripts\python` for the dry run. Na
 
 ## AI providers
 
-| Provider | What Morrow uses it for |
+**Daily Flow** (`python3 -m pipeline`) uses Codex CLI for research and text tasks such as ranking jobs and drafting screening answers. Research uses Codex's built-in web search in a read-only session. Make sure `codex` is on `PATH` and run `codex login` as the user and in the environment that runs the flow. Containers don't inherit your host's Codex login.
+
+`--cli codex` is the default. Older Daily Flow commands with `--cli both`, `--cli claude` or `--cli kiro` still work, but all select Codex. Daily Flow doesn't fall back to Claude. Browser takeover and code autofix are separate from these research and text tasks and are still being migrated.
+
+| Provider | Standalone commands (outside Daily Flow) |
 | --- | --- |
 | <img src=".github/assets/claude.svg" width="20" alt=""> **Claude Code** | Default for text and web research. Required for the browser agent that finishes stuck forms and reviews profiles. |
 | <img src=".github/assets/kiro.svg" width="20" alt=""> **Kiro CLI** | Text, study notes and web research. No browser-agent support. |
-| <img src=".github/assets/codex.svg" width="20" alt=""> **Codex CLI** | Text only: read resumes, rank jobs and draft screening answers. |
+| <img src=".github/assets/codex.svg" width="20" alt=""> **Codex CLI** | Read resumes, rank jobs and draft screening answers. |
 | <img src=".github/assets/endpoint.svg" width="20" alt=""> **OpenAI-compatible endpoints** | Rank jobs, draft answers and tailor resumes with Ollama, LM Studio or a host such as Groq. No browser agent or web research. |
 
 *The server icon denotes API compatibility, not a particular provider.*
