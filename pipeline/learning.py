@@ -1,4 +1,4 @@
-"""The day's study material in user/research/, written with the claude or kiro CLI.
+"""The day's study material in user/research/, written with Codex in Daily Flow.
 
 - learning/weeks/week-NN.md: the 90-day plan, one file per week. A week file that
   is missing (or short of days) is written by the CLI when that week comes up.
@@ -41,6 +41,7 @@ DEFAULT_GOAL = "interview readiness in AI/ML, system design, full-stack developm
 _generation_lock = threading.RLock()
 
 Ask = Callable[[str], str]
+DAILY_CLI = 'codex'
 
 #: A "{\bfseries Category:} items" line of the resume's Skills section: the fallback study areas.
 _SKILL_LINE = re.compile(r"^\{\\bfseries (?P<category>[^}]+?):\}[ \t]*(?P<items>.*?)(?:\\par\\vspace\{\d+pt\})?[ \t]*$", re.M)
@@ -85,13 +86,25 @@ def _plain_tex(text: str) -> str:
     return " ".join(text.replace("$", "").replace("\\", "").split())
 
 
-def ask_cli(cli: Optional[str] = None) -> Ask:
-    return lambda prompt: ai_cli.ask(prompt, cli)
+def ask_cli(cli: str = DAILY_CLI) -> Ask:
+    sign_in_required = threading.Event()
+
+    def ask(prompt: str) -> str:
+        if sign_in_required.is_set():
+            raise ai_cli.ClaudeSignInError()
+        try:
+            return ai_cli.ask(prompt, cli)
+        except ai_cli.ClaudeSignInError:
+            sign_in_required.set()
+            raise
+
+    return ask
 
 
 def researchers(cli: Optional[str] = None) -> Dict[str, Ask]:
-    """One ask per CLI in the team (claude and kiro by default); the first one also merges."""
-    names = ai_cli.team(cli) or ["claude"]  # no CLI at all: asking fails later with a clear error
+    """Daily Flow uses Codex; standalone callers may request a legacy team."""
+    wanted = cli or DAILY_CLI
+    names = ai_cli.team(wanted) or [wanted]
     return {name: ask_cli(name) for name in names}
 
 

@@ -142,7 +142,7 @@ def test_the_pipeline_passes_ignore_window_to_every_apply_stage(monkeypatch):
     from pipeline import run
 
     monkeypatch.setattr(run, "_startup_jobs_on", lambda env: True)
-    args = run.parse_args(["--ignore-window"])
+    args = run.parse_args(["--ignore-window", "--only", "apply:startups"])
     args.today = None
     stages = {stage.name: stage for stage in run.build_stages(args, ["hirist"])}
     for name in ("apply:naukri", "apply:hirist", "apply:startups"):

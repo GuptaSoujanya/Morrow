@@ -8,9 +8,10 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _optional_stages_off(monkeypatch):
+def _optional_stages_off(monkeypatch, tmp_path):
     from pipeline import run
 
+    monkeypatch.setenv("MORROW_USER_DIR", str(tmp_path / "user"))
     monkeypatch.setattr(run, "_startup_jobs_on", lambda env: False)
     monkeypatch.setattr(run, "_replies_on", lambda env: False)
     monkeypatch.setattr(run, "_outreach_on", lambda env: False)

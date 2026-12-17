@@ -1,8 +1,46 @@
 """Daily learning is a bounded subset and must not replace the job workflow."""
 import datetime as dt
+import os
+from pathlib import Path
+
+import pytest
 
 from common.memory import Memory, FAILED
 from pipeline import run
+
+
+@pytest.mark.parametrize('previous', [None, '0'])
+def test_run_day_scopes_codex_to_workers_and_final_stage(
+    previous: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = 'MORROW_DAILY_CODEX'
+    if previous is None:
+        monkeypatch.delenv(marker, raising=False)
+    else:
+        monkeypatch.setenv(marker, previous)
+    seen = []
+
+    def worker() -> int:
+        seen.append(('worker', os.getenv(marker)))
+        return run.EXIT_OK
+
+    def finish() -> int:
+        seen.append(('final', os.getenv(marker)))
+        if previous is not None:
+            raise KeyboardInterrupt
+        return run.EXIT_OK
+
+    args = run.parse_args(['continue', '--dry-run'])
+    stages = [run.Stage('research:test', worker, parallel=True), run.Stage('final:test', finish, final=True)]
+    memory = Memory(tmp_path)
+    if previous is None:
+        assert run.run_day(args, stages, memory) == run.EXIT_OK
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run.run_day(args, stages, memory)
+
+    assert seen == [('worker', '1'), ('final', '1')]
+    assert os.getenv(marker) == previous
 
 
 def test_study_selects_only_course_papers_news_and_repositories():

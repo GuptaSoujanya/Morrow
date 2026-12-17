@@ -69,10 +69,12 @@ def prepare(lane: str, base: str) -> Dict[str, str]:
     return environment
 
 
-def in_container(lane: str, command: Sequence[str]) -> List[str]:
+def in_container(lane: str, command: Sequence[str], *, daily_codex: bool = False) -> List[str]:
     """`python3 -m <command>` in the site's own container, its screen published on its watch port."""
+    # Forward the policy, not the host's model credentials or profile paths.
+    policy = ["-e", "MORROW_DAILY_CODEX=1"] if daily_codex else []
     return ["docker", "compose", "-f", str(COMPOSE_FILE), "run", "--rm", "--service-ports", "-T",
-            lane, "python3", "-m", *command]
+            *policy, lane, "python3", "-m", *command]
 
 
 def watch_url(lane: str) -> str:
@@ -114,7 +116,10 @@ def run_isolated(lane: str, command: Sequence[str], overrides: Mapping[str, str]
     env = dict(os.environ)
     env.update(overrides)
     env["PYTHONUNBUFFERED"] = "1"
-    argv = in_container(lane, command) if container else [sys.executable, "-m", *command]
+    if container:
+        argv = in_container(lane, command, daily_codex=env.get("MORROW_DAILY_CODEX") == "1")
+    else:
+        argv = [sys.executable, "-m", *command]
     try:
         process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, errors="replace")

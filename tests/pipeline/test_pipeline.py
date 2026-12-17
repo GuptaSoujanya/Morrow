@@ -304,7 +304,8 @@ def test_lanes_group_by_site_and_run_the_bot_as_a_child(capsys):
     assert "BROWSER_PROFILE_DIR" not in lanes.prepare("linkedin", "user/browser/naukri")
     assert lanes.run_isolated("hirist", ("calendar", "2026", "1"), {"BROWSER_PROFILE_DIR": "x"}) == 0
     assert "[hirist]" in capsys.readouterr().err
-    assert all(s.command for s in run.build_stages(_args(), ["hirist"]) if s.name.split(":")[0] in ("profile", "apply"))
+    assert all(s.command for s in run.build_stages(_args(), ["hirist"])
+               if not s.final and s.name.split(":")[0] in ("profile", "apply"))
 
 
 def test_a_crashing_stage_does_not_stop_the_day(tmp_path):
@@ -324,7 +325,7 @@ def test_stage_order_and_selection():
                      "apply:naukri",
                      "apply:hirist", "apply:instahyre", "research:resume", "brief:goal",
                      "brief:system-design", "brief:papers", "brief:tech-news", "brief:companies", "brief:repositories",
-                     "diagnose", "autofix", "research:companies"]
+                     "apply:careers", "research:companies", "diagnose", "tracker"]
     stages = run.build_stages(_args(), ["hirist"])
     assert [s.name for s in run.selected(stages, ["profile"], [])] == ["profile:naukri", "profile:linkedin",
                                                                        "profile:hirist"]
@@ -351,16 +352,17 @@ def test_inbox_stages_read_each_boards_inbox_before_its_profile_and_apply(monkey
         ["inbox:naukri"], ["inbox:hirist", "profile:hirist", "apply:hirist"]]
 
 
-def test_board_stages_run_each_boards_own_bot(monkeypatch):
-    from hirist_bot import cli as hirist_cli, update_profile as hirist_profile
+def test_board_profile_and_budgeted_apply_use_the_same_arguments_in_both_modes(monkeypatch):
+    from hirist_bot import update_profile as hirist_profile
 
     seen = []
     monkeypatch.setattr(hirist_profile, "main", lambda flags: seen.append(("profile", flags)) or 0)
-    monkeypatch.setattr(hirist_cli, "main", lambda flags: seen.append(("apply", flags)) or 0)
-    work = {s.name: s.work for s in run.build_stages(_args(dry_run=True), ["hirist"])}
-    work["profile:hirist"]()
-    work["apply:hirist"]()
-    assert seen == [("profile", ["--dry-run", "--create-profile"]), ("apply", ["--dry-run"])]
+    monkeypatch.setattr(run.daily_boards, "main", lambda flags: seen.append(("apply", flags)) or 0)
+    stages = {s.name: s for s in run.build_stages(_args(dry_run=True), ["hirist"])}
+    stages["profile:hirist"].work()
+    stages["apply:hirist"].work()
+    assert seen == [("profile", ["--dry-run", "--create-profile"]), ("apply", ["hirist", "--target", "50", "--dry-run"])]
+    assert stages["apply:hirist"].command == ("pipeline.daily_boards", *seen[1][1])
 
 
 def test_naukri_and_linkedin_profile_stages_use_the_browser_agent(monkeypatch):
@@ -473,7 +475,9 @@ def test_the_team_is_both_clis_by_default(monkeypatch):
     assert ai_cli.team() == ["claude", "kiro"] and ai_cli.team("kiro") == ["kiro"]
     assert ai_cli.chosen_cli("both") == "claude"
     monkeypatch.setattr(ai_cli.shutil, "which", lambda name: "/bin/kiro-cli" if name == "kiro-cli" else None)
-    assert ai_cli.team() == ["kiro"] and list(learning.researchers()) == ["kiro"]
+    assert ai_cli.team() == ["kiro"] and list(learning.researchers()) == ["codex"]
+    with pytest.raises(ai_cli.AIError, match='Codex CLI'):
+        learning.researchers()['codex']('No legacy fallback')
 
 
 def test_cli_commands(monkeypatch):
@@ -720,13 +724,14 @@ def test_course_check_finds_broken_anchors_and_pages_the_site_hides(tmp_path):
     assert any("points at no heading" in p for p in content.week_problems(1, learning_root))
 
 
-def test_the_startup_bot_is_its_own_browser_lane_when_turned_on(monkeypatch):
+def test_startup_lane_requires_explicit_selection_even_when_enabled(monkeypatch):
     from startup_bot import cli as startup_cli
 
     monkeypatch.setattr(run, "_startup_jobs_on", lambda env: True)
     seen = []
     monkeypatch.setattr(startup_cli, "main", lambda flags: seen.append(flags) or 0)
-    stages = {s.name: s for s in run.build_stages(_args(dry_run=True), ["hirist"])}
+    assert "apply:startups" not in [s.name for s in run.build_stages(_args(), ["hirist"])]
+    stages = {s.name: s for s in run.build_stages(_args(dry_run=True, only=["apply:startups"]), ["hirist"])}
     assert stages["apply:startups"].command == ("startup_bot", "--dry-run")
     stages["apply:startups"].work()
     assert seen == [["--dry-run"]]
