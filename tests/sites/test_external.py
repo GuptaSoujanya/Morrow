@@ -695,6 +695,17 @@ def test_a_complete_form_is_submitted_once_and_counted_after_the_site_confirms(t
     assert applied.questions_answered == len(result.filled)
 
 
+def test_careers_window_closing_before_submit_keeps_a_completed_form_unsent(tmp_path: Path) -> None:
+    page = _confirming_page()
+
+    result = ext.apply_here(_browser(page), JOB, PROFILE, _Engine(), _settings(), _resume(tmp_path),
+                            dry_run=False, career_allowed=lambda: False)
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert page.buttons[0].clicks == 0
+    assert _by_name(page, "first_name").value == "Jane"
+
+
 def test_a_required_question_without_an_answer_stops_short_of_submitting(tmp_path):
     page = _confirming_page(why_required=True)
 

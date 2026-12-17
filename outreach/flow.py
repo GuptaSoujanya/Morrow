@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from common import company_outreach, company_store
 from common.models import Profile, Settings
 from common.run import EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK
+from sites_bot.browser_agent import browser_policy_problem
 
 from . import linkedin, store
 
@@ -367,6 +368,9 @@ def run(settings: Settings, profile: Profile, client: Any, *, dry_run: bool = Fa
             logger.warning("Outreach: the email part stopped (%s: %s); LinkedIn goes on.", type(exc).__name__, exc)
             summary["email"] = {"failed": str(exc)[:400] if isinstance(exc, ValueError) else type(exc).__name__}
     if not linkedin_part:
+        return summary
+    if not dry_run and (problem := browser_policy_problem()):
+        summary["linkedin"] = {"skipped": problem}
         return summary
     paused = store.paused(settings.db_path, now)
     due = follow_ups(settings, profile, now) if not dry_run else [

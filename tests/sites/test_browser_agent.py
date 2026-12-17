@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -124,6 +125,7 @@ def claude(monkeypatch):
     _Claude.hang = False
     monkeypatch.setattr(agent.subprocess, "Popen", _Claude)
     monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/local/bin/claude" if name == "claude" else None)
+    monkeypatch.setattr(agent, "_claude_login_required", False)
     agent.reset()
     return _Claude
 
@@ -178,6 +180,33 @@ def _resume(tmp_path):
     pdf = tmp_path / "Jane_Doe_Resume.pdf"
     pdf.write_bytes(b"%PDF-1.4 resume")
     return pdf
+
+
+def test_daily_direct_browser_task_does_not_launch_or_stage(monkeypatch, claude, settings, tmp_path):
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    workdir = tmp_path / "agent"
+
+    run = agent.run_agent(_Driver(), settings, "synthetic task", workdir, (_resume(tmp_path),))
+
+    assert run.report is None
+    assert "Daily Flow requires Codex" in run.problem
+    assert not claude.calls
+    assert not workdir.exists()
+
+
+@pytest.mark.parametrize("finish", [agent.take_over, agent.finish_application])
+def test_daily_application_handoff_remains_manual_without_claiming_attempt(
+    monkeypatch, claude, settings, profile, job, finish,
+):
+    from sites_bot import application_brain
+
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    result = finish(_Driver(), job, profile, settings, None, False, _stuck())
+
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
+    assert "Daily Flow requires Codex" in result.detail
+    assert not application_brain.blocked(settings, job)
+    assert not claude.calls
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +544,49 @@ def test_no_report_means_check_by_hand(claude, settings, profile, job):
     assert not ext.retryable({"site": SITE, "why": result.detail})
 
 
+@pytest.mark.parametrize("channel", ["result", "stderr", "stdout"])
+def test_explicit_claude_login_failure_stops_later_launches(
+    claude: type[_Claude], settings: Settings, job: JobPosting,
+    monkeypatch: pytest.MonkeyPatch, channel: str, tmp_path: Path,
+) -> None:
+    from common.llm import browser_quota
+    from sites_bot import application_brain as brain
+
+    message = "Not logged in · Please run /login"
+    terminal = json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                           "terminal_reason": "api_error", "result": message})
+    outputs = {"result": (terminal, ""), "stderr": ("", message), "stdout": (message, "")}
+
+    def logged_out(process: _Claude, timeout: int | None = None) -> tuple[str, str]:
+        process.returncode = 1
+        return outputs[channel]
+
+    monkeypatch.setattr(claude, "communicate", logged_out)
+    driver = _Driver()
+    profile = Profile()
+    first = agent.take_over(driver, job, profile, settings, None, False, _stuck())
+    agent.reset()
+    agent.take_over(driver, job, profile, settings, None, False, _stuck())
+    other_job = JobPosting(job_id="other", url="https://careers.other.test/role")
+    driver.url = other_job.url
+    stuck = ext.ExternalResult(status=ApplyStatus.EXTERNAL_MANUAL, url=driver.url, detail="No application form found")
+    skipped = agent.take_over(driver, other_job, profile, settings, None, False, stuck)
+    direct_application = agent.finish_application(driver, other_job, profile, settings, None, False, stuck)
+    direct = agent.run_agent(driver, settings, "offline", tmp_path / "direct")
+
+    assert len(claude.calls) == 1, "the same logged-out backend must not be relaunched"
+    assert first.status == ApplyStatus.ERROR
+    assert "/login" in first.detail and "restart" in first.detail
+    assert brain.blocked(settings, job) == "uncertain"
+    assert not ext.retryable({"site": SITE, "why": first.detail}, agent=True)
+    assert skipped is stuck and not brain.blocked(settings, other_job)
+    assert direct_application.status == ApplyStatus.EXTERNAL_MANUAL and "/login" in direct_application.detail
+    assert direct.report is None and "/login" in direct.problem
+    assert not direct.workdir.exists()
+    assert not direct.timed_out and not direct.quota_limited and not browser_quota()
+    assert not agent.reserve_task(settings)
+
+
 def test_a_task_that_runs_too_long_is_stopped_with_its_mcp_server(claude, settings, profile, job, monkeypatch):
     claude.hang = True
     signals = []
@@ -565,14 +637,16 @@ def test_browser_cli_quota_keeps_attempt_for_review(claude, settings, profile, j
     assert len(claude.calls) == 1
 
 
-def test_browser_page_text_cannot_pause_the_lane(claude, settings, monkeypatch, tmp_path):
+@pytest.mark.parametrize("page_text", ["Usage limit reached", "Not logged in · Please run /login"])
+def test_browser_page_text_cannot_pause_the_lane(claude, settings, monkeypatch, tmp_path, page_text):
     from common import llm
 
-    page = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "Usage limit reached"}]}}
+    page = {"type": "user", "message": {"content": [{"type": "tool_result", "content": page_text}]}}
     error = {"type": "result", "is_error": True, "terminal_reason": "api_error", "result": "API Error: 502"}
     monkeypatch.setattr(claude, "communicate", lambda self, timeout: (json.dumps(page) + "\n" + json.dumps(error), ""))
     run = agent.run_agent(_Driver(), settings, "test", tmp_path)
     assert "502" in run.problem and not llm.browser_quota()
+    assert agent.reserve_task(settings)
 
 
 def test_without_a_devtools_address_claude_is_not_started(claude, settings, profile, job):

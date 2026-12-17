@@ -27,7 +27,7 @@ from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from urllib3.exceptions import HTTPError as TransportError
@@ -432,11 +432,28 @@ def _result(job: JobPosting, status: str, detail: str, filled: int = 0, missing:
     )
 
 
+def _on_board(board: Board, url: str) -> bool:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    home = _host(board.home)
+    domains = (home, "hirist.tech") if board.name == "hirist" else (home,)
+    return parsed.scheme in ("http", "https") and any(
+        host == domain or host.endswith("." + domain) for domain in domains
+    )
+
+
+def _on_board_control(board: Board, url: str, control: Any) -> bool:
+    href = control.get_attribute("href")
+    return not href or _on_board(board, urljoin(url, href))
+
+
 def _field_labels(driver: Any) -> set:
     return {item.question or item.name for item in ext.application_fields(ext.discover_fields(driver))}
 
 
-def _wait_after_click(driver: Any, board: Board, handles: List[str], timeout_s: float, before: set) -> str:
+def _wait_after_click(
+    driver: Any, board: Board, handles: List[str], timeout_s: float, before: set, *, native_only: bool = False,
+) -> str:
     """What the Apply click led to: 'applied', 'site' (left the board), 'form', or '' (nothing seen)."""
     deadline = time.monotonic() + timeout_s
     home = _host(board.home)
@@ -447,7 +464,8 @@ def _wait_after_click(driver: Any, board: Board, handles: List[str], timeout_s: 
         if new:
             driver.switch_to.window(new[-1])
         url = ext._current_url(driver)
-        if url and home not in _host(url) and "about:blank" not in url:
+        on_board = _on_board(board, url) if native_only else home in _host(url)
+        if url and not on_board and "about:blank" not in url:
             return "site"
         if board.name == "cutshort" and thread_id(url):
             return "applied"
@@ -480,6 +498,8 @@ def answer_form(
     filled = []  # type: List[str]
     fields = []  # type: List[Any]
     for _ in range(MAX_FORM_PAGES):
+        if settings.native_board_only and not _on_board(board, ext._current_url(driver)):
+            return False, filled, ["the form left the job board"]
         if application_landed(driver, board):
             return True, filled, []
         fields = ext.application_fields(ext.settled_fields(driver))
@@ -503,6 +523,8 @@ def answer_form(
             moved, problem = ext.next_page(driver, step)
         if not moved:
             return False, filled, ["the form did not move on (%s)" % problem]
+    if settings.native_board_only and not _on_board(board, ext._current_url(driver)):
+        return False, filled, ["the form left the job board"]
     held = ext.disabled_step(driver)
     if held:
         blank = [item.question or item.name for item in fields if (item.question or item.name) not in filled and not item.value]
@@ -639,7 +661,17 @@ def apply_to(
         gone = dead_reason(ext._page_text(driver))
         if gone:
             return _result(job, ApplyStatus.NO_APPLY_BUTTON, "the posting is gone: %s" % gone)
-        buttons = _wait_for_controls(driver, board.apply, AFTER_CLICK_WAIT_S) + _controls(driver, board.external)
+        buttons = _wait_for_controls(driver, board.apply, AFTER_CLICK_WAIT_S)
+        if settings.native_board_only:
+            url = ext._current_url(driver)
+            if not _on_board(board, url):
+                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "posting left the job board")
+            native_buttons = [button for button in buttons if _on_board_control(board, url, button)]
+            if not native_buttons and (buttons or _controls(driver, board.external)):
+                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "off-board Apply control skipped")
+            buttons = native_buttons
+        else:
+            buttons += _controls(driver, board.external)
         if not buttons:
             return _result(job, ApplyStatus.NO_APPLY_BUTTON, "no Apply button (controls: %s)" % ", ".join(
                 [ext._control_text(c) for c in ext._visible_controls(driver)][:8]))
@@ -653,6 +685,8 @@ def apply_to(
         checked = job
         second = []
         if board.second_apply:
+            if settings.native_board_only and not _on_board(board, ext._current_url(driver)):
+                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "Apply left the job board")
             second = _wait_for_controls(driver, board.second_apply, AFTER_CLICK_WAIT_S)
             checked = replace(job, url=ext._current_url(driver))
             # Cutshort keeps the public Apply link after an application. Its
@@ -661,9 +695,16 @@ def apply_to(
                 return _result(job, ApplyStatus.ALREADY_APPLIED,
                                "%s shows an existing application conversation" % board.label)
             if second:
+                if settings.native_board_only and (
+                    not _on_board(board, checked.url) or not _on_board_control(board, checked.url, second[0])
+                ):
+                    return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "off-board Apply control skipped")
                 before = _field_labels(driver)
                 ext._click(driver, second[0])
-        landed = _wait_after_click(driver, board, handles, AFTER_CLICK_WAIT_S, before)
+        wait_options = {"native_only": True} if settings.native_board_only else {}
+        landed = _wait_after_click(driver, board, handles, AFTER_CLICK_WAIT_S, before, **wait_options)
+        if settings.native_board_only and (landed == "site" or not _on_board(board, ext._current_url(driver))):
+            return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "Apply left the job board")
         if landed == "site":
             return _company_site(driver, board, job, profile, engine, settings, resume_pdf)
         confirmation = ("a submission receipt in the matching conversation" if board.name == "cutshort"
@@ -686,6 +727,8 @@ def apply_to(
             status=ApplyStatus.EXTERNAL_MANUAL, url=ext._current_url(driver), ats=board.name,
             detail="needs you for: %s" % "; ".join(missing), filled=filled, missing=missing,
             resume=str(resume_pdf or ""))
+        if settings.native_board_only:
+            return _result(job, ApplyStatus.EXTERNAL_MANUAL, stuck.detail, len(filled), len(missing))
         taken = browser_agent.take_over(driver, job, profile, settings, resume_pdf, False, stuck)
         if taken is not stuck and taken.status == ApplyStatus.APPLIED_EXTERNAL:
             if (_host(taken.url) != _host(board.home) if board.name == "cutshort"
@@ -833,6 +876,7 @@ def run_board(
             elif scored.score < settings.min_score:
                 summary.below_score += 1
         if not _llm_ranking_covered(ranked, settings, client, dry_run, board):
+            summary.ranking_coverage_blocked = True
             return summary
         selected = ranking.select_for_application(ranked, run_settings, ledger.has_applied, source=board.label)
         facts = answers_module.facts_fingerprint(profile, settings)
@@ -846,6 +890,8 @@ def run_board(
         sent = unconfirmed = blank = 0
         per_company = ledger.open_per_company()
         for scored in selected:
+            if llm.browser_quota():
+                break
             if limit is not None and sent >= limit:
                 break
             job = scored.job
@@ -1116,8 +1162,13 @@ def chosen_boards(names: Optional[List[str]], settings: Settings) -> List[Board]
     return [BOARDS[name] for name in wanted if name in BOARDS]
 
 
-def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
-    """Run the board loop; `only` limits it to one board (the per-board bots call this)."""
+def main(
+    argv: Optional[List[str]] = None,
+    only: Optional[Board] = None,
+    *,
+    native_budget: Optional[Callable[[], int]] = None,
+) -> int:
+    """Run the board loop, optionally with a live native-only budget for one board."""
     from common import browser, browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common import resume as resume_module
     from common.answers import AnswerEngine
@@ -1133,6 +1184,8 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
         logger.error("Could not load settings or profile: %s", exc)
         return EXIT_CONFIG
     dry_run = args.dry_run or settings.dry_run
+    if native_budget is not None:
+        settings = replace(settings, native_board_only=True, external_apply=False, browser_agent=False)
     if not args.ignore_window and not dry_run and not args.profile_only:
         closed = outside_run_window(settings)
         if closed:
@@ -1142,8 +1195,22 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     if not boards:
         logger.error("No board chosen: pass --site (%s) or set PLATFORMS in .env.", ", ".join(sorted(BOARDS)))
         return EXIT_CONFIG
+    if native_budget is not None and not dry_run and any(board.name == "cutshort" for board in boards):
+        from cutshort_bot import questionnaires
+
+        if not callable(getattr(questionnaires, "verify_application", None)):
+            logger.error("Cutshort: application confirmation is unavailable; no applications attempted.")
+            return EXIT_FAILED
     keep_log(settings, only.name if only else "boards")
     limit = args.limit if args.limit is not None else settings.platform_limit
+
+    def attempt_limit() -> Optional[int]:
+        # A full restart reenters run_board with its in-memory count reset.
+        if native_budget is None:
+            return limit
+        remaining = native_budget()
+        return remaining if limit is None else min(remaining, limit)
+
     browser_agent.reset()
     ledger = ledger_module.open_ledger(settings)
     client = llm.build_client(settings)
@@ -1158,6 +1225,8 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     boards_failed: List[str] = []
     try:
         for board in boards:
+            if llm.browser_quota():
+                break
             # The board's own browser profile, as the dashboard and the pipeline give it, so a run started
             # by hand never shares a Chrome with Naukri, Studio or another board.
             board_settings = browser_lanes.own_profile(settings, board.name)
@@ -1193,7 +1262,7 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
                 if args.profile_only:
                     continue
                 summary = attempt_board(board, lambda: run_board(drivers[-1], board, board_settings, profile, ledger,
-                                                                 engine, client, limit, dry_run, resume_pdf,
+                                                                 engine, client, attempt_limit(), dry_run, resume_pdf,
                                                                  restart), restart)
                 if summary is None:
                     boards_failed.append(board.label)
@@ -1220,10 +1289,13 @@ def main(argv: Optional[List[str]] = None, only: Optional[Board] = None) -> int:
     if boards_failed:
         logger.error("Boards not finished because the browser stopped answering: %s", ", ".join(boards_failed))
         return EXIT_FAILED
-    if llm.out_of_quota():
+    quota = llm.out_of_quota() or llm.browser_quota()
+    if quota:
         logger.error("Stopped early: the model is out of quota (%s). The lane resumes when the window resets.",
-                     llm.out_of_quota())
+                     quota)
         return EXIT_QUOTA
+    if any(summary.ranking_coverage_blocked for summary in totals.values()):
+        return EXIT_FAILED
     return EXIT_OK
 
 

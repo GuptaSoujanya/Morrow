@@ -19,6 +19,7 @@ BETA_JOB = {"job_id": "b1", "title": "Backend Engineer", "url": "https://beta.ex
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    monkeypatch.delenv("MORROW_DAILY_CODEX", raising=False)
     monkeypatch.setenv("LINKEDIN_BROWSER_PROFILE_DIR", str(tmp_path / "linkedin"))
     settings = Settings(db_path=str(tmp_path / "jobs.db"), data_dir=str(tmp_path / "inputs"),
                         report_dir=str(tmp_path / "reports"), resume_path=str(tmp_path / "Resume.pdf"),
@@ -174,8 +175,11 @@ def test_nobody_is_messaged_at_a_company_that_answered_the_email(world):
     assert slugs(settings.db_path) == {"priya-s": "company_replied"}
 
 
-def test_dry_run_plans_the_round_without_a_browser_or_any_record(world):
+@pytest.mark.parametrize("daily_codex", [False, True])
+def test_dry_run_plans_the_round_without_a_browser_or_any_record(world, monkeypatch, daily_codex):
     settings, profile, _ = world
+    if daily_codex:
+        monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
 
     def no_browser(_settings):
         raise AssertionError("a dry run opened a browser")
@@ -186,6 +190,22 @@ def test_dry_run_plans_the_round_without_a_browser_or_any_record(world):
     assert summary["linkedin"]["invites_left"] == 10
     assert [item["company"] for item in summary["linkedin"]["next_companies"]] == ["Acme Labs", "Beta Systems"]
     assert store.people(settings.db_path) == [] and company_outreach.records(settings.db_path)[0]["state"] == "gmail"
+
+
+def test_daily_codex_skips_linkedin_before_claude_lookup_or_browser(world, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, profile, _ = world
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    lookups: list[str] = []
+    monkeypatch.setattr(flow, "shutil", SimpleNamespace(which=lookups.append))
+
+    def no_browser(_settings: Settings) -> None:
+        raise AssertionError("Daily Flow opened the LinkedIn browser")
+
+    summary = flow.run(settings, profile, None, email=False, now=MONDAY, browser=no_browser)
+
+    reason = summary["linkedin"]["skipped"]
+    assert "Daily Flow requires Codex" in reason and "install claude" not in reason
+    assert lookups == []
 
 
 def test_weekends_rest_and_a_failed_email_part_still_runs_linkedin(world, monkeypatch):

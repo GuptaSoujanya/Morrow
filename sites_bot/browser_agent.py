@@ -1,4 +1,4 @@
-"""Claude Code as the bot's browser agent, for one company-site task at a time.
+"""The bot's browser agent, for one company-site task at a time.
 
 The scripted filler in external.py knows the common forms. When a site beats it
 (an odd widget, a page that will not move on, a resume step it cannot find),
@@ -7,6 +7,7 @@ the bot's own Chrome, so the sign-ins, cookies and the half-filled page carry
 over. Claude works the page through the browser tools only, from the facts
 given in the task, and replies with a JSON report. A "submitted" report counts
 only when the confirmation it quotes is on the page Selenium reads afterwards.
+Daily Flow requires Codex and does not use this standalone Claude path.
 """
 
 import argparse
@@ -55,6 +56,17 @@ _NOT_FOR_AGENT = (
 )
 
 _started = 0
+_claude_login_required = False
+_CLAUDE_LOGIN_MESSAGE = "Not logged in · Please run /login"
+_CLAUDE_SIGN_IN = f"Claude Code: {_CLAUDE_LOGIN_MESSAGE}. After signing in, restart this bot process"
+
+
+def browser_policy_problem() -> str:
+    """Return why browser AI cannot run under the inherited policy, if blocked."""
+    if os.environ.get("MORROW_DAILY_CODEX") == "1":
+        return ("Daily Flow requires Codex for browser AI, but a browser-only Codex MCP route "
+                "has not been verified. No browser agent was started; review this task manually.")
+    return ""
 
 
 @dataclass
@@ -70,7 +82,7 @@ class AgentRun:
 
 
 def reset() -> None:
-    """Start a new browser run with a fresh task count and quota memo."""
+    """Reset the per-run task count and quota memo, not the process's sign-in block."""
     from common.llm import allow_quota_again
 
     global _started
@@ -86,7 +98,7 @@ def reserve_task(settings: Settings) -> bool:
     """Share the per-run task limit with bounded non-application browser tasks."""
     from common.llm import browser_quota
     global _started
-    if not settings.browser_agent or tasks_left(settings) <= 0 or browser_quota():
+    if not settings.browser_agent or _claude_login_required or tasks_left(settings) <= 0 or browser_quota():
         return False
     _started += 1
     return True
@@ -106,7 +118,7 @@ def should_take_over(settings: Settings, result: Any) -> bool:
     from common.llm import browser_quota
     from .page_brain import human_verification_stop
 
-    if not settings.browser_agent or tasks_left(settings) <= 0 or browser_quota():
+    if not settings.browser_agent or _claude_login_required or tasks_left(settings) <= 0 or browser_quota():
         return False
     if result.status not in (ApplyStatus.EXTERNAL_MANUAL, ApplyStatus.ERROR):
         return False
@@ -469,15 +481,22 @@ def run_agent(
     files: Tuple[Path, ...] = (),
     system: str = "",
 ) -> AgentRun:
-    """Run one `claude -p` task against this browser; the report is None when it gave none.
+    """Run one standalone `claude -p` task unless blocked by Daily Flow policy.
 
     `system` is appended to claude's system prompt: the agent's role and skill.
     """
+    global _claude_login_required
+    run = AgentRun(report=None, workdir=workdir, seconds=0.0, problem=browser_policy_problem())
+    if run.problem:
+        return run
+
     from common.llm import _extract_json, note_out_of_quota
 
+    if _claude_login_required:
+        run.problem = _CLAUDE_SIGN_IN
+        return run
     started = time.monotonic()
     workdir.mkdir(parents=True, exist_ok=True)
-    run = AgentRun(report=None, workdir=workdir, seconds=0.0)
     endpoint = cdp_endpoint(driver)
     if not endpoint:
         run.problem = "the browser exposes no DevTools address to attach to"
@@ -541,22 +560,27 @@ def run_agent(
     outer = next((event for event in reversed(events) if event.get("type") == "result"), {})
     run.cost_usd = outer.get("total_cost_usd")
     run.turns = outer.get("num_turns")
+    diagnostics = [str(outer.get(key) or "") for key in ("terminal_reason", "result")]
+    errors = outer.get("errors")
+    if isinstance(errors, list):
+        diagnostics.extend(message for message in errors if isinstance(message, str))
+    diagnostics.extend([err or "", out if not events else ""])
+    if any(" ".join(line.split()).casefold() == _CLAUDE_LOGIN_MESSAGE.casefold()
+           for text in diagnostics for line in text.splitlines()):
+        _claude_login_required = True
+        run.problem = _CLAUDE_SIGN_IN
+        return run
     if run.problem:
         return run
     run.report = _extract_json(str(outer.get("result") or ""))
     if outer.get("is_error") or (run.report is None and (process.returncode or not outer
                                                          or str(outer.get("subtype", "")).startswith("error_"))):
-        diagnostics = [str(outer.get(key) or "") for key in ("terminal_reason", "result")]
-        errors = outer.get("errors")
-        if isinstance(errors, list):
-            diagnostics.extend(message for message in errors if isinstance(message, str))
         for event in events:
             if event.get("type") == "assistant" and event.get("error") == "rate_limit":
                 diagnostics.append("Claude rate limit")
             info = event.get("rate_limit_info")
             if event.get("type") == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected":
                 diagnostics.append("Claude rate limit")
-        diagnostics.extend([err or "", out if not events else ""])
         run.quota_limited = any(note_out_of_quota(text, browser=True) for text in diagnostics)
         if run.quota_limited:
             run.report = None
@@ -823,6 +847,10 @@ def finish_application(
     if prior:
         return replace(previous, status=ApplyStatus.ALREADY_APPLIED if prior == 'confirmed' else ApplyStatus.EXTERNAL_MANUAL,
                        detail='Application agent: %s. Check the saved attempt before retrying.' % prior)
+    if problem := browser_policy_problem():
+        return replace(previous, status=ApplyStatus.EXTERNAL_MANUAL, detail=problem)
+    if _claude_login_required:
+        return replace(previous, status=ApplyStatus.EXTERNAL_MANUAL, detail=_CLAUDE_SIGN_IN)
 
     global _started
     _started += 1
@@ -899,6 +927,9 @@ def take_over(
         return result
     if not should_take_over(settings, result):
         return result
+    if problem := browser_policy_problem():
+        detail = " ".join(part for part in (result.detail, problem) if part)
+        return replace(result, status=ApplyStatus.EXTERNAL_MANUAL, detail=detail)
 
     from .external import (
         By, ExternalError, WebDriverException, _CHALLENGE_CSS, _HumanVerification,
@@ -982,6 +1013,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parse_args(argv)
     configure_logging(args.verbose)
+    if problem := browser_policy_problem():
+        logger.error("%s", problem)
+        return EXIT_FAILED
     try:
         settings = config.load_settings(args.env, {"dry_run": True} if args.dry_run else {})
         profile = profile_module.load_profile(settings)

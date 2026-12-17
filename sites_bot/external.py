@@ -31,12 +31,13 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 from . import browser_agent, page_brain
-from common.answers import _NOT_FOR_JUDGEMENT, match_option
+from common.answers import _NOT_FOR_JUDGEMENT, facts_fingerprint, match_option
 from common.browser import human_pause, human_type, safe_get
+from common.ledger import Ledger
 from common.models import AnswerMode, ApplyResult, ApplyStatus, JobPosting, Profile, Settings
 from common.shared_files import atomic_write_text, locked_file
 from common import guardrails, paths
-from common.llm import browser_quota, out_of_quota
+from common.llm import LLMClient, browser_quota, out_of_quota
 
 
 logger = logging.getLogger(__name__)
@@ -527,6 +528,20 @@ def detect_ats(url: str) -> str:
         if needle in host:
             return name
     return "website"
+
+
+def _direct_ats(url: str) -> str:
+    """Only known ATS domains, not boards, generic career sites or lookalikes."""
+    try:
+        location = urlparse(url)
+        host = location.hostname or ""
+        if location.scheme != "https" or location.username is not None or location.port not in (None, 443):
+            return ""
+    except ValueError:
+        return ""
+    return next((name for domain, name in ATS_HOSTS
+                 if "." in domain and name not in (*NOT_A_CAREER_SITE, "naukri")
+                 and (host == domain or host.endswith("." + domain))), "")
 
 
 def _yc_job_url(url: str) -> bool:
@@ -2001,6 +2016,8 @@ def apply_here(
     settings: Settings,
     resume_pdf: Optional[Path],
     dry_run: bool,
+    *,
+    career_allowed: Callable[[], bool] | None = None,
 ) -> ExternalResult:
     """Apply on the page the browser is showing; never submit a half-filled form."""
     url = _current_url(driver)
@@ -2021,7 +2038,8 @@ def apply_here(
         result.detail = "%s applications need a %s session; finish this one by hand" % (ats, ats)
         return result
     try:
-        return _apply_native_form(driver, job, profile, answer_engine, settings, resume_pdf, dry_run, result)
+        return _apply_native_form(driver, job, profile, answer_engine, settings, resume_pdf, dry_run, result,
+                                  career_allowed=career_allowed)
     except _HumanVerification as check:
         if check.outcome is not None:
             result.filled += check.outcome.filled
@@ -2046,11 +2064,17 @@ _SAVED_SESSION_REQUIRED = (
 def _apply_native_form(
     driver: Any, job: JobPosting, profile: Profile, answer_engine: Any, settings: Settings,
     resume_pdf: Optional[Path], dry_run: bool, result: ExternalResult,
+    *, career_allowed: Callable[[], bool] | None = None,
 ) -> ExternalResult:
     from .accounts import sign_in
     from .cold_email import harvest_contacts
 
     url, ats = result.url, result.ats
+
+    def on_career_site() -> bool:
+        current = _current_url(driver)
+        return bool(_direct_ats(current)) and urlparse(current).hostname == urlparse(url).hostname
+
     _require_no_human_check(driver, discover_fields(driver))
     harvest_contacts(driver, job, settings, "career page %s" % (urlparse(url).netloc or ats or "the employer"))
     said = already_applied(driver)
@@ -2139,6 +2163,9 @@ def _apply_native_form(
     writer = long_answer_writer(settings, answer_engine, job)
     saw_file_input = False
     for page in range(1, MAX_PAGES + 1):
+        if career_allowed is not None and not on_career_site():
+            result.detail = "the form left the supported careers host; finish this one by hand"
+            return result
         outcome = fill_form(driver, fields, profile, answer_engine, resume_pdf, writer, settings, guard_verification=True)
         result.filled += outcome.filled
         result.missing = outcome.missing
@@ -2206,6 +2233,9 @@ def _apply_native_form(
 
     submitted_fields = discover_fields(driver)
     _require_no_human_check(driver, submitted_fields)
+    if career_allowed is not None and not (on_career_site() and career_allowed()):
+        result.detail = "the careers host or run allowance changed before Submit; nothing sent"
+        return result
     try:
         # A click that raises may already have submitted the form; never replay it.
         submit.click()
@@ -2509,9 +2539,67 @@ def browser_answers(driver: Any) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class CareerPass:
+    """Ranked pending entries and limits for the native-only careers pass."""
+
+    entries: Sequence[tuple[JobPosting, Dict[str, str]]]
+    max_attempts: int
+    max_confirmations: int
+    allowed: Callable[[], bool]
+
+
+def ranked_pending_careers(
+    settings: Settings, profile: Profile, ledger: Ledger, client: LLMClient,
+) -> list[tuple[JobPosting, Dict[str, str]]]:
+    """Filter the existing worklist before opening a browser, then reuse normal matching."""
+    from naukri_bot import ranking
+    from .application_brain import blocked
+    from .platforms import BOARDS, board_job_id
+    from common.ledger import company_key
+
+    held = ledger.sent_unconfirmed() | ledger.waiting_on_you(facts_fingerprint(profile, settings))
+    per_company = ledger.open_per_company()
+    entries: dict[str, Dict[str, str]] = {}
+    jobs: list[JobPosting] = []
+    for entry in pending_company_sites(settings):
+        if not retryable(entry) or not _direct_ats(entry["site"]):
+            continue
+        job = job_from_entry(entry)
+        try:
+            origin = (urlparse(job.url).hostname or "").removeprefix("www.")
+        except ValueError:
+            continue
+        for board in BOARDS.values():
+            if origin == (urlparse(board.home).hostname or "").removeprefix("www."):
+                job = replace(job, job_id=board_job_id(board, job.url))
+                break
+        key = company_key(job.company)
+        if (not key or not job.title or job.job_id in entries or job.job_id in held
+                or ledger.has_applied(job.job_id) or blocked(settings, job)
+                or guardrails.guard_job(profile, job) or guardrails.own_company(profile, url=entry["site"])
+                or (settings.max_per_company > 0 and per_company.get(key, 0) >= settings.max_per_company)):
+            continue
+        entries[job.job_id] = entry
+        jobs.append(job)
+    postings = ledger.postings(entries)
+    jobs = [replace(job, description=postings.get(job.job_id, {}).get("description", ""),
+                    experience=postings.get(job.job_id, {}).get("experience", "")) for job in jobs]
+    if not jobs:
+        return []
+    ranked = ranking.rank(profile, jobs, client, settings, source="Daily careers")
+    if ranked and sum(item.llm_score is not None for item in ranked) / len(ranked) < settings.min_llm_rank_coverage:
+        logger.warning("Careers matching did not meet MIN_LLM_RANK_COVERAGE; nothing will be submitted.")
+        return []
+    selected = ranking.select_for_application(ranked, replace(settings, target_applications=None),
+                                              ledger.has_applied, source="Daily careers")
+    return [(item.job, entries[item.job.job_id]) for item in selected]
+
+
 def retry_pending(
-    driver: Any, settings: Settings, profile: Profile, answer_engine: Any, ledger: Any,
+    driver: Any, settings: Settings, profile: Profile, answer_engine: Any, ledger: Ledger,
     base_pdf: Optional[Path], dry_run: bool, reopen: Optional[Any] = None,
+    *, career_pass: CareerPass | None = None,
 ) -> Dict[str, int]:
     """Work through user/inputs/company_sites.md again; counts of what became of each entry tried.
 
@@ -2527,11 +2615,28 @@ def retry_pending(
     # The same cap the Naukri and board loops keep: open applications per company, every bot counted.
     per_company = ledger.open_per_company()
     home = driver.current_window_handle
-    for entry in [entry for entry in pending_company_sites(settings) if retryable(entry, settings.browser_agent)]:
+    if career_pass is not None:
+        if dry_run or settings.dry_run or not settings.external_apply:
+            return counts
+        settings = replace(settings, browser_agent=False, session_only=True)
+    entries = career_pass.entries if career_pass is not None else [
+        (job_from_entry(entry), entry) for entry in pending_company_sites(settings)
+    ]
+    targets: set[str] = set()
+    facts = facts_fingerprint(profile, settings) if career_pass is not None else ""
+    for job, entry in entries:
         if browser_quota():
             break
+        if career_pass is not None and (
+            counts["tried"] >= career_pass.max_attempts or counts["applied"] >= career_pass.max_confirmations
+            or not career_pass.allowed() or out_of_quota()
+        ):
+            break
+        if not retryable(entry, settings.browser_agent):
+            continue
+        if career_pass is not None and (not _direct_ats(entry["site"]) or ledger.has_applied(job.job_id)):
+            continue
         company = (entry.get("company") or "").casefold()
-        job = job_from_entry(entry)
         own = guardrails.guard_job(profile, job) or guardrails.own_company(profile, url=entry.get("site", ""))
         if own:
             logger.warning("[retry] %s @ %s dropped from the list: %s", job.title, job.company, guardrails.refusal(own))
@@ -2548,6 +2653,11 @@ def retry_pending(
             # Same company, same wall: the entry gets today's reason without another visit.
             record_company_site(settings, job, replace(walls[company], url=entry["site"]))
             continue
+        if career_pass is not None:
+            target = entry["site"].split("#", 1)[0]
+            if target in targets:
+                continue
+            targets.add(target)
         sent = Path(entry.get("resume to send", ""))
         resume_pdf = sent if entry.get("resume to send") and sent.is_file() else base_pdf
         logger.info("[retry %d] %s @ %s: %s", counts["tried"] + 1, job.title, job.company, entry["site"])
@@ -2559,12 +2669,43 @@ def retry_pending(
         try:
             if safe_get(driver, entry["site"]):
                 human_pause(1.5, 3.0)
-                result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run)
-                result = browser_agent.take_over(driver, job, profile, settings, resume_pdf, dry_run, result)
+                if career_pass is None:
+                    result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run)
+                elif _direct_ats(_current_url(driver)) == _direct_ats(entry["site"]):
+                    result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run,
+                                        career_allowed=career_pass.allowed)
+                else:
+                    logger.info("      -> redirected outside the supported ATS; left pending")
+                if result is not None:
+                    result = browser_agent.take_over(driver, job, profile, settings, resume_pdf, dry_run, result)
             else:
                 logger.info("      -> could not open the site")
         except WebDriverException as exc:
             logger.warning("      -> browser error: %s", " ".join(str(exc).split())[:200])
+        if result is not None:
+            logger.info("      -> %s (%s)", result.status, result.detail[:300])
+            if result.status == ApplyStatus.APPLIED_EXTERNAL:
+                ledger.record_attempt(result.to_apply_result(job), title=job.title, company=job.company)
+                counts["applied"] += 1
+                forget_company_site(settings, job)
+                if key:
+                    per_company[key] = per_company.get(key, 0) + 1
+            elif result.status in (GONE, ApplyStatus.ALREADY_APPLIED):
+                if career_pass is not None and result.status == ApplyStatus.ALREADY_APPLIED:
+                    ledger.record_attempt(result.to_apply_result(job), title=job.title, company=job.company)
+                counts["gone"] += 1
+                forget_company_site(settings, job)
+            elif result.status in (ApplyStatus.EXTERNAL_MANUAL, ApplyStatus.ERROR):
+                counts["still waiting"] += 1
+                record_company_site(settings, job, result)
+                if career_pass is not None:
+                    ledger.record_attempt(result.to_apply_result(job), title=job.title, company=job.company, facts=facts)
+                    if "submit was clicked" in result.detail.casefold():
+                        logger.warning("Careers pass stopped after an unconfirmed Submit; review it before retrying.")
+                        break
+                failures[company] = failures.get(company, 0) + 1
+                if "the site asks for an account" in result.detail or failures[company] >= SAME_SITE_FAILURES:
+                    walls[company] = result
         # safe_get reports a dead browser as a page it could not open, so every
         # remaining entry would quietly retry against it; the list is only worth
         # going on with in a browser that still answers.
@@ -2581,24 +2722,6 @@ def retry_pending(
             except Exception as problem:
                 logger.error("Could not open another browser (%s); the rest waits for the next run.", problem)
                 break
-        if result is None:
-            continue
-        logger.info("      -> %s (%s)", result.status, result.detail[:300])
-        if result.status == ApplyStatus.APPLIED_EXTERNAL:
-            counts["applied"] += 1
-            forget_company_site(settings, job)
-            ledger.record_attempt(result.to_apply_result(job), title=job.title, company=job.company)
-            if key:
-                per_company[key] = per_company.get(key, 0) + 1
-        elif result.status in (GONE, ApplyStatus.ALREADY_APPLIED):
-            counts["gone"] += 1
-            forget_company_site(settings, job)
-        elif result.status in (ApplyStatus.EXTERNAL_MANUAL, ApplyStatus.ERROR):
-            counts["still waiting"] += 1
-            record_company_site(settings, job, result)
-            failures[company] = failures.get(company, 0) + 1
-            if "the site asks for an account" in result.detail or failures[company] >= SAME_SITE_FAILURES:
-                walls[company] = result
     return counts
 
 

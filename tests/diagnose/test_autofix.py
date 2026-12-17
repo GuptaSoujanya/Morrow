@@ -307,6 +307,39 @@ def test_run_writes_the_report_from_the_latest_audit(tmp_path, monkeypatch):
         autofix.run(SimpleNamespace(report_dir=str(tmp_path / "empty"), db_path="", data_dir=""), day=None, clis=[], timeout_s=1, dry_run=True)
 
 
+def test_daily_autofix_applies_deterministic_fixes_without_launching_a_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    reports = tmp_path / "reports"
+    folder = reports / "2026-11-11"
+    folder.mkdir(parents=True)
+    (folder / "diagnostics.json").write_text(json.dumps({"causes": CAUSES}))
+    env = tmp_path / ".env"
+    env.write_text("MIN_SCORE=30\n")
+    answers = tmp_path / "answers.txt"
+    answers.write_text("Q: Current city\nA: Others\n")
+    settings = SimpleNamespace(report_dir=str(reports), db_path=str(tmp_path / "none.db"), data_dir=str(tmp_path))
+    monkeypatch.setattr("common.profile.load_profile", lambda s: SimpleNamespace(current_location="Pune"))
+
+    # Make the legacy path otherwise runnable without a real checkout or subprocess.
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(autofix, "_git", lambda *_: "")
+
+    def unexpected_launch(command: list[str], **_: str | int | bool) -> None:
+        pytest.fail(f"Daily Flow attempted to launch {command[0]}")
+
+    monkeypatch.setattr(autofix.os_compat, "popen_group", unexpected_launch)
+    payload = autofix.run(settings, day=None, clis=autofix.CLIS, timeout_s=5, dry_run=False,
+                          env_path=env, repo=tmp_path, test_runner=lambda *_: (0, "1 passed"))
+
+    assert autofix.current_env(env)["MIN_SCORE"] == "65"
+    assert answers.read_text() == "Q: Current city\nA: Pune\n"
+    assert payload["code"]["tasks"] and payload["code"]["attempts"] == []
+    assert payload["failed_steps"] == ["Code changes through a coding CLI"]
+    assert "coding CLI unavailable" in (folder / "autofix.md").read_text()
+
+
 def test_main_turns_autofix_false_into_a_dry_run(tmp_path, monkeypatch):
     reports = tmp_path / "reports"
     (reports / "2026-11-11").mkdir(parents=True)

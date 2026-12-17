@@ -1619,6 +1619,8 @@ def _verdict(result: ProfileCheck) -> Tuple[bool, str]:
 def repair(driver: Any, board: Board, settings: Settings, result: ProfileCheck, plan: Any, facts: str,
            email: str, files: Tuple[Path, ...], workdir: Path, profile: Optional[Profile] = None) -> ProfileCheck:
     """Send the agent back for the sections the page did not show, then check the page again."""
+    if problem := browser_agent.browser_policy_problem():
+        return replace(result, saved=False, why=problem)
     passes = max(0, int(getattr(settings, "profile_repair_passes", 0) or 0))
     for attempt in range(1, passes + 1):
         broken = result.needs_repair
@@ -1856,6 +1858,10 @@ def _blocked_why(notes: List[str]) -> str:
 def run(driver: Any, board: Board, settings: Settings, profile: Optional[Profile], task: str,
         files: Tuple[Path, ...], plan: Any, label: str) -> Tuple[bool, str]:
     """One profile-agent run, checked; (saved, notes for memory and the log)."""
+    if problem := browser_agent.browser_policy_problem():
+        logger.error("%s: %s", board.label, problem)
+        return False, problem
+
     from .accounts import account_email
 
     settings = agent_settings(settings)

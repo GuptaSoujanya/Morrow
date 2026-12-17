@@ -47,6 +47,32 @@ def _report(**extra):
     return report
 
 
+def test_daily_profile_update_stops_before_preparing_an_edit(monkeypatch, tmp_path):
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    reports = tmp_path / "reports"
+
+    saved, why = profile_agent.run(None, BOARD, Settings(report_dir=str(reports)), None,
+                                   "synthetic profile update", (), None, "profile")
+
+    assert not saved
+    assert "Daily Flow requires Codex" in why
+    assert not reports.exists()
+
+
+def test_daily_profile_repair_leaves_unverified_edit_for_review(monkeypatch, tmp_path):
+    monkeypatch.setenv("MORROW_DAILY_CODEX", "1")
+    section = Section("Resume headline", "updated", after="Synthetic headline", on_page=False)
+    before = profile_agent.ProfileCheck(False, "Headline not seen after reload", sections=[section])
+
+    result = profile_agent.repair(None, BOARD, Settings(profile_repair_passes=1), before,
+                                  None, "", "", (), tmp_path)
+
+    assert not result.saved
+    assert "Daily Flow requires Codex" in result.why
+    assert result.unverified == [section]
+    assert not (tmp_path / "repair-1").exists()
+
+
 def test_verify_tolerates_layout_but_not_missing_text():
     page = "Resume headline AI Engineer | LLM Evaluation | LangChain | Python  Key skills LangChain FastAPI"
     assert profile_agent.verify("AI Engineer | LLM Evaluation | LangChain | Python", page)[0] is True

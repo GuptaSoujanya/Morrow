@@ -2,6 +2,7 @@
 
 import os
 import re
+import runpy
 import sys
 from datetime import date
 from pathlib import Path
@@ -19,7 +20,7 @@ from sites_bot import external as ext
 from sites_bot import platforms as pf
 from common.ledger import Ledger
 from common.models import ApplyStatus, JobPosting, Profile, RunSummary, ScoredJob, Settings
-from common.run import EXIT_LOGIN, EXIT_OK
+from common.run import EXIT_FAILED, EXIT_LOGIN, EXIT_OK, EXIT_QUOTA
 
 HIRIST = pf.BOARDS["hirist"]
 INSTAHYRE = pf.BOARDS["instahyre"]
@@ -617,6 +618,47 @@ def test_board_cli_returns_ok_when_empty_search_completes(
 
     monkeypatch.setattr(pf, "collect", lambda *args: [])
     assert main(["--ignore-window"]) == EXIT_OK
+
+
+@pytest.mark.parametrize("rated,score,quota,expected_exit", [
+    pytest.param(9, 80, False, EXIT_FAILED, id="below-coverage"),
+    pytest.param(9, 80, True, EXIT_QUOTA, id="actual-quota"),
+    pytest.param(10, 40, False, EXIT_OK, id="coverage-met-no-eligible-jobs"),
+])
+def test_instahyre_command_distinguishes_rank_coverage_from_no_eligible_jobs(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    rated: int, score: int, quota: bool, expected_exit: int,
+) -> None:
+    from common import llm
+    from instahyre_bot import questionnaires
+    from naukri_bot import ranking
+
+    offline_board_cli.min_llm_rank_coverage = 0.5
+    jobs = [_job(str(n)) for n in range(20)]
+    monkeypatch.setattr(pf, "collect", lambda *args: jobs)
+    monkeypatch.setattr(llm, "build_client", lambda settings: SimpleNamespace())
+    monkeypatch.setattr(questionnaires, "finish_pending", lambda *args, **kwargs: None)
+
+    def rank(
+        profile: Profile, found: list[JobPosting], client: SimpleNamespace, settings: Settings, *, source: str,
+    ) -> list[ScoredJob]:
+        if quota:
+            llm.note_out_of_quota("Test model session limit reached")
+        return [ScoredJob(job=job, score=score, reasons=[], llm_score=score if i < rated else None)
+                for i, job in enumerate(found)]
+
+    monkeypatch.setattr(ranking, "rank", rank)
+    monkeypatch.setattr(sys, "argv", ["instahyre_bot", "--ignore-window"])
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module("instahyre_bot", run_name="__main__")
+
+    assert exc.value.code == expected_exit
+    with Ledger(offline_board_cli.db_path) as ledger:
+        record, = ledger.runs_between("0000", "9999")
+    assert (record["collected"], record["attempted"], record["applied"]) == (20, 0, 0)
+    if rated == 9:
+        assert "Instahyre" in caplog.text and "45%" in caplog.text and "50%" in caplog.text
 
 
 def test_model_limit_pauses_only_the_affected_pipeline_lane(offline_board_cli, tmp_path, monkeypatch):

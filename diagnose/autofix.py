@@ -662,6 +662,11 @@ def fix_code(repo: Path, day: str, causes: Sequence[Dict[str, Any]], plan: Optio
     tasks = code_tasks(causes, plan)
     result: Dict[str, Any] = {"tasks": tasks, "attempts": [], "used": "", "files": [], "kept": False, "tests": {},
                               "summary": "", "patch": ""}
+    if tasks and os.environ.get("MORROW_DAILY_CODEX") == "1":
+        trail.add("Code changes through a coding CLI", research="%d code tasks from the audit and plan." % len(tasks),
+                  verify="coding CLI unavailable in Daily Flow: no Codex edit mode limited to autofix's allowed paths",
+                  check="not run", execute="not applied: the tasks are listed in the report for a person", ok=False)
+        return result
     proxies = {name: os.environ[name] for name in PROXY_VARIABLES if os.environ.get(name)}
     research = "%d code tasks from %d code causes and the plan; CLIs installed, in order: %s%s." % (
         len(tasks), sum(1 for c in causes if c.get("fix_kind") == "code"), ", ".join(clis) or "none",
