@@ -8,6 +8,8 @@ import time
 from typing import Any, List, Optional, Protocol, Tuple
 
 from selenium.common.exceptions import (
+    InvalidSessionIdException,
+    NoSuchWindowException,
     ElementClickInterceptedException,
     NoSuchElementException,
     StaleElementReferenceException,
@@ -580,6 +582,13 @@ def _describe_drawer(driver: WebDriver, limit: int = 8) -> str:
         return "could not inspect drawer: %s" % type(exc).__name__
 
 
+def session_lost(exc: WebDriverException) -> bool:
+    message = (exc.msg or "").casefold()
+    return isinstance(exc, (InvalidSessionIdException, NoSuchWindowException)) or any(
+        signal in message for signal in ("invalid session id", "chrome not reachable", "disconnected: not connected to devtools", "tab crashed")
+    )
+
+
 def handle_chatbot(
     driver: WebDriver,
     profile: Profile,
@@ -595,6 +604,8 @@ def handle_chatbot(
         return ChatbotOutcome(False, 0, 0, "drawer_not_found")
     except WebDriverException as exc:
         logger.error("Could not inspect chatbot drawer (%s): %s", type(exc).__name__, exc)
+        if session_lost(exc):
+            raise
         return ChatbotOutcome(False, 0, 0, "%s: %s" % (type(exc).__name__, exc))
 
     answered = 0
@@ -603,6 +614,8 @@ def handle_chatbot(
         state = _dom_state(driver)
     except (StaleElementReferenceException, WebDriverException) as exc:
         logger.error("Could not read initial chatbot state (%s): %s", type(exc).__name__, exc)
+        if session_lost(exc):
+            raise
         return ChatbotOutcome(False, 0, 0, "%s: %s" % (type(exc).__name__, exc))
     changed_at = time.monotonic()
     acted_state: Optional[Tuple[int, int, int, int, int, str]] = None
@@ -654,6 +667,8 @@ def handle_chatbot(
             human_pause(0.2, 0.5)
         except (ElementClickInterceptedException, WebDriverException) as exc:
             logger.error("Chatbot dispatch failed (%s): %s", type(exc).__name__, exc)
+            if session_lost(exc):
+                raise
             return ChatbotOutcome(False, answered, 0, "%s: %s" % (type(exc).__name__, exc))
     return ChatbotOutcome(False, answered, 0, "timeout")
 

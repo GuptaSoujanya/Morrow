@@ -398,6 +398,20 @@ def test_the_summary_says_where_every_collected_job_went(fake_naukri, tmp_path):
     assert sorted(attempted) == ["fine", "good"]
 
 
+def test_uncertain_native_click_is_not_replayed_including_old_chatbot_rows(fake_naukri, tmp_path):
+    install, attempted = fake_naukri
+    queue = [_scored(90 - i, 1, jid) for i, jid in enumerate(("new", "legacy", "preclick", "timeout"))]
+    with Ledger(str(tmp_path / "test.db")) as ledger:
+        for scored, status, detail in zip(queue,
+                ("naukri_apply_unconfirmed", ApplyStatus.CHATBOT_TIMEOUT, ApplyStatus.ERROR, ApplyStatus.CHATBOT_TIMEOUT),
+                ("review", "InvalidSessionIdException: Message: invalid session id", "InvalidSessionIdException: before click", "timeout")):
+            ledger.record_attempt(ApplyResult(scored.job.job_id, scored.job.url, status, detail), facts="old")
+    install(queue, {})
+    summary = _run(tmp_path, _settings())
+    assert attempted == ["preclick", "timeout"]
+    assert summary.held_back == 2
+
+
 def test_three_refusals_in_a_row_end_the_run_after_one_cool_off(fake_naukri, tmp_path, monkeypatch):
     install, attempted = fake_naukri
     waited = []

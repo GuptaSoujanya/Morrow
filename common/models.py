@@ -102,6 +102,7 @@ class ApplyStatus:
     QUOTA_EXPIRED = "quota_expired"
     SESSION_EXPIRED = "session_expired"
     CHATBOT_TIMEOUT = "chatbot_timeout"
+    NAUKRI_APPLY_UNCONFIRMED = "naukri_apply_unconfirmed"
     #: Naukri answered the Apply click with "There was an error while
     #: processing your request". Five in a row ended a run at 46 applications
     #: in 24 hours, so it is how Naukri says the day is over.
@@ -120,7 +121,7 @@ class ApplyStatus:
     #: CHATBOT_TIMEOUT) or whose outcome could not be read (ERROR) has still
     #: spent the slot. On 2026-11-05, 22 such retries plus 27 applications made
     #: up the whole 50-slot day.
-    MAY_CONSUME_QUOTA = (APPLIED, ABSTAINED, CHATBOT_TIMEOUT, ERROR)
+    MAY_CONSUME_QUOTA = (APPLIED, ABSTAINED, CHATBOT_TIMEOUT, NAUKRI_APPLY_UNCONFIRMED, ERROR)
 
     #: Statuses that mean "stop the run immediately".
     TERMINAL = (QUOTA_EXPIRED, SESSION_EXPIRED)
@@ -520,6 +521,7 @@ class Settings:
     # on by default, and applications per board per run.
     platforms: str = "hirist,instahyre"
     platform_limit: Optional[int] = 10
+    native_board_only: bool = False
     # Startup jobs (python3 -m sites_bot.startup_jobs): YC posts and HN "Who is hiring?".
     startup_jobs: bool = False
     # python3 -m diagnose.autofix: apply the audit's settings and answer fixes and hand the code
@@ -632,6 +634,7 @@ class RunSummary:
     started_at: str = field(default_factory=lambda: datetime.now().isoformat())
     finished_at: str = ""
     login_required: bool = False
+    ranking_coverage_blocked: bool = False
 
 
 __all__ = [

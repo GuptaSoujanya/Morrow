@@ -408,7 +408,7 @@ class Ledger:
             raise
 
     def sent_unconfirmed(self) -> Set[str]:
-        """Jobs whose latest attempt clicked Submit on a company site and saw no confirmation.
+        """Jobs whose latest attempt may have submitted without a confirmation.
 
         The application may have gone through, so another attempt could send it twice.
         """
@@ -417,12 +417,14 @@ class Ledger:
                 rows = self._connection.execute(
                     """SELECT a.job_id FROM applications a
                        WHERE a.id = (SELECT MAX(b.id) FROM applications b WHERE b.job_id = a.job_id)
-                         AND (a.detail LIKE ? OR a.detail LIKE ?)""",
-                    ("%submit was clicked%", "%browser agent did not report%"),
+                         AND (a.detail LIKE ? OR a.detail LIKE ? OR a.status = ?
+                              OR (a.status = ? AND (a.detail LIKE ? OR a.detail LIKE ?)))""",
+                    ("%submit was clicked%", "%browser agent did not report%", ApplyStatus.NAUKRI_APPLY_UNCONFIRMED,
+                     ApplyStatus.CHATBOT_TIMEOUT, "InvalidSessionIdException:%", "NoSuchWindowException:%"),
                 ).fetchall()
             return {row[0] for row in rows}
         except sqlite3.Error:
-            logger.exception("failed to list company-site submits without a confirmation")
+            logger.exception("failed to list attempts without a submission confirmation")
             raise
 
     def external_history(self) -> Dict[str, Dict[str, Any]]:

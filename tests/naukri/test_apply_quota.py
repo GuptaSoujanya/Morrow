@@ -31,7 +31,7 @@ class _Driver:
 def test_the_daily_quota_is_named_and_ends_the_run():
     driver = _Driver({"status": 403, "message": "Daily quota of jobs exceeded", "body": "{}"})
 
-    status, said = apply_module._server_refusal(driver)
+    _, status, said = apply_module._apply_response(driver)
 
     assert status == ApplyStatus.QUOTA_EXPIRED, "a used-up quota must stop the run, not look like a hiccup"
     assert status in ApplyStatus.TERMINAL
@@ -41,20 +41,20 @@ def test_the_daily_quota_is_named_and_ends_the_run():
 def test_any_other_refusal_keeps_naukris_own_words():
     driver = _Driver({"status": 500, "message": "Service unavailable", "body": "{}"})
 
-    status, said = apply_module._server_refusal(driver)
+    _, status, said = apply_module._apply_response(driver)
 
     assert status == ApplyStatus.NAUKRI_REFUSED and status not in ApplyStatus.TERMINAL
     assert said == "Naukri says: Service unavailable (500)"
 
 
 def test_a_refusal_without_a_message_still_reports_the_code():
-    status, said = apply_module._server_refusal(_Driver({"status": 403, "message": "", "body": ""}))
+    _, status, said = apply_module._apply_response(_Driver({"status": 403, "message": "", "body": ""}))
     assert (status, said) == (ApplyStatus.NAUKRI_REFUSED, "Naukri says: no reason given (403)")
 
 
 @pytest.mark.parametrize("recorded", [None, {}, {"status": 200, "message": "ok"}, "nonsense"])
 def test_an_apply_that_went_through_is_not_a_refusal(recorded):
-    assert apply_module._server_refusal(_Driver(recorded)) == ("", "")
+    assert apply_module._apply_response(_Driver(recorded))[1:] == ("", "")
 
 
 def test_the_watcher_survives_a_browser_that_will_not_run_it():
@@ -64,12 +64,12 @@ def test_the_watcher_survives_a_browser_that_will_not_run_it():
             raise WebDriverException("no such window")
 
     apply_module._watch_apply_calls(_Broken())
-    assert apply_module._server_refusal(_Broken()) == ("", "")
+    assert apply_module._apply_response(_Broken()) == (False, "", "")
 
 
 def test_the_quota_code_alone_ends_the_run_when_the_message_moved():
     body = '{"message": "", "validationErrors": [{"field": "Apply Quota", "customErrorCode": 403009}]}'
-    status, said = apply_module._server_refusal(_Driver({"status": 403, "message": "", "body": body}))
+    _, status, said = apply_module._apply_response(_Driver({"status": 403, "message": "", "body": body}))
     assert status == ApplyStatus.QUOTA_EXPIRED
     assert "403009" in said
     assert apply_module.QUOTA_ERROR_CODE == 403009
@@ -77,7 +77,7 @@ def test_the_quota_code_alone_ends_the_run_when_the_message_moved():
 
 def test_other_error_codes_are_not_the_quota():
     body = '{"message": "Something else", "validationErrors": [{"customErrorCode": 403001}]}'
-    status, _ = apply_module._server_refusal(_Driver({"status": 403, "message": "Something else", "body": body}))
+    _, status, _ = apply_module._apply_response(_Driver({"status": 403, "message": "Something else", "body": body}))
     assert status == ApplyStatus.NAUKRI_REFUSED
 
 
@@ -184,3 +184,40 @@ def test_a_stalled_questionnaire_after_an_accepted_click_spent_the_slot_too(monk
                                        Profile(full_name="T"), object(), Settings(dry_run=False, data_dir=str(tmp_path)))
 
     assert result.status == ApplyStatus.CHATBOT_TIMEOUT and result.quota_consumed
+
+
+@pytest.mark.parametrize("phase, receipt, expected", [
+    ("watch", None, ApplyStatus.ERROR),
+    ("click", None, "naukri_apply_unconfirmed"),
+    ("drawer", None, "naukri_apply_unconfirmed"),
+    ("drawer", {"status": 200}, "naukri_apply_unconfirmed"),
+])
+def test_session_loss_respects_click_boundary_and_observed_quota(monkeypatch, tmp_path, phase, receipt, expected):
+    from selenium.common.exceptions import InvalidSessionIdException
+    from common.models import JobPosting, Profile, Settings
+
+    _stub_job_page(monkeypatch)
+    clicks = []
+
+    class Page:
+        dead = False
+
+        def execute_script(self, script, *args):
+            if self.dead or phase == "watch":
+                raise InvalidSessionIdException("session closed")
+            return receipt if clicks else None
+
+        def click(self):
+            clicks.append(1)
+            if phase == "click":
+                raise InvalidSessionIdException("click response lost")
+
+        def find_element(self, *args):
+            self.dead = True
+            raise InvalidSessionIdException("drawer connection lost")
+
+    page = Page()
+    monkeypatch.setattr(apply_module, "classify_apply_button", lambda driver: (page, "native"))
+    result = apply_module.apply_to_job(page, JobPosting("j", "https://example.test/j"), Profile(), object(),
+                                       Settings(data_dir=str(tmp_path), dry_run=False))
+    assert (result.status, result.quota_consumed, clicks) == (expected, receipt is not None, [] if phase == "watch" else [1])

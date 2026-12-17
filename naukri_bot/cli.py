@@ -851,8 +851,8 @@ def run(
             selected = [scored for scored in selected if scored.job.job_id not in unconfirmed]
             summary.held_back += len(sent_before)
             logger.info(
-                "Held back %d company-site job(s) where Submit was already clicked without a "
-                "confirmation (%s); check them by hand so nothing is sent twice.",
+                "Held back %d job(s) that may already have been submitted (%s); "
+                "check them by hand so nothing is sent twice.",
                 len(sent_before),
                 ", ".join(scored.job.company or scored.job.title for scored in sent_before),
             )
@@ -1288,7 +1288,7 @@ class _LoginUnavailable(RuntimeError):
     """An expected sign-in failure that needs a concise recovery message."""
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, native_only: bool = False) -> int:
     args = parse_args(argv)
     configure_logging(args.verbose)
 
@@ -1314,14 +1314,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_OK
     from common import assist
 
-    if args.planned_headline_first:
+    native_only = native_only or args.planned_headline_first
+    if native_only:
         if settings.target_applications == 0:
-            logger.info("Application limit is zero; skipping headline verification and applications.")
+            logger.info("Application limit is zero; skipping native applications.")
             return EXIT_OK
         settings = replace(settings, external_apply=False, browser_agent=False)
-    else:
+    if not args.planned_headline_first:
         keep_log(settings, "naukri")
-        assist.run_pass(settings, write=not settings.dry_run)
+        if not native_only:
+            assist.run_pass(settings, write=not settings.dry_run)
 
     try:
         profile = profile_module.load_profile(settings)
@@ -1380,7 +1382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             early_access=args.early_access or args.early_access_only,
             early_access_limit=args.early_access_limit,
             early_access_only=args.early_access_only,
-            native_only=args.planned_headline_first,
+            native_only=native_only,
         )
     except BrowserProfileLocked as exc:
         logger.error("Naukri applications blocked: %s", exc)
@@ -1409,7 +1411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     from common.llm import browser_quota
     if browser_quota():
         return EXIT_QUOTA
-    if not args.planned_headline_first:
+    if not native_only:
         assist.run_pass(settings, write=not settings.dry_run)
     from common import report
 

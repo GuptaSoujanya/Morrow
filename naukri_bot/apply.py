@@ -18,7 +18,7 @@ from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.ui import WebDriverWait
 
 from common.browser import human_pause, safe_get
-from .chatbot import AnswerEngine, handle_chatbot
+from .chatbot import AnswerEngine, handle_chatbot, session_lost
 from common.models import ApplyResult, ApplyStatus, JobPosting, Profile, Settings
 
 
@@ -70,6 +70,8 @@ def _safe_url(driver: WebDriver) -> str:
     try:
         return driver.current_url or ""
     except WebDriverException as exc:
+        if session_lost(exc):
+            raise
         logger.debug("Could not read the current URL: %s", exc)
         return ""
 
@@ -113,6 +115,8 @@ def _wait_for_apply_controls(
     except TimeoutException:
         return False
     except WebDriverException as exc:
+        if session_lost(exc):
+            raise
         logger.warning("Could not wait for the apply control: %s", exc)
         return False
 
@@ -235,44 +239,33 @@ def _watch_apply_calls(driver: WebDriver) -> None:
     try:
         driver.execute_script(_WATCH_APPLY_SCRIPT)
     except WebDriverException as exc:
+        if session_lost(exc):
+            raise
         logger.debug("Could not watch Naukri's apply call (%s)", type(exc).__name__)
 
 
-def _server_refusal(driver: WebDriver) -> Tuple[str, str]:
-    """(status, Naukri's own words) for a refused apply call; ("", "") while none has failed."""
+def _apply_response(driver: WebDriver) -> Tuple[bool, str, str]:
+    """Read acceptance and refusal from the same receipt before the browser can disappear."""
     try:
         recorded = driver.execute_script("return window.__morrowApply")
-    except WebDriverException:
-        return "", ""
+    except WebDriverException as exc:
+        if session_lost(exc):
+            raise
+        return False, "", ""
     if not isinstance(recorded, dict) or not recorded.get("status"):
-        return "", ""
-    code = int(recorded["status"])
+        return False, "", ""
+    try:
+        code = int(recorded["status"])
+    except (TypeError, ValueError):
+        return False, "", ""
     if code < 400:
-        return "", ""
+        return 200 <= code < 300, "", ""
     body = str(recorded.get("body") or "").strip()
     message = str(recorded.get("message") or "").strip() or body
     if _QUOTA_MESSAGE.search(message) or _QUOTA_CODE.search(body):
-        return ApplyStatus.QUOTA_EXPIRED, "Naukri says: %s (its own daily limit for this account, %d, code %s)" % (
+        return False, ApplyStatus.QUOTA_EXPIRED, "Naukri says: %s (its own daily limit for this account, %d, code %s)" % (
             message or "quota exceeded", code, QUOTA_ERROR_CODE)
-    return ApplyStatus.NAUKRI_REFUSED, "Naukri says: %s (%d)" % (message or "no reason given", code)
-
-
-def _server_accepted(driver: WebDriver) -> bool:
-    """Whether Naukri's apply call answered 2xx to the Apply click.
-
-    That answer is when Naukri debits the day's allowance, before any questionnaire
-    opens, so an application that then stops at a question has still spent a slot.
-    """
-    try:
-        recorded = driver.execute_script("return window.__morrowApply")
-    except WebDriverException:
-        return False
-    if not isinstance(recorded, dict) or not recorded.get("status"):
-        return False
-    try:
-        return 200 <= int(recorded["status"]) < 300
-    except (TypeError, ValueError):
-        return False
+    return False, ApplyStatus.NAUKRI_REFUSED, "Naukri says: %s (%d)" % (message or "no reason given", code)
 
 
 def _visible_message(driver: WebDriver, xpath: str) -> str:
@@ -376,6 +369,8 @@ def _looks_logged_out(driver: WebDriver) -> bool:
             "'continue with google')]",
         )
     except WebDriverException as exc:
+        if session_lost(exc):
+            raise
         logger.debug("Could not check the sign-in state: %s", exc)
         return False
     return any(control.is_displayed() for control in controls)
@@ -386,6 +381,7 @@ def _reload_and_check_applied(driver: WebDriver, job: JobPosting) -> str:
     # applications showed nothing for the full verification window, then
     # rendered span#already-applied on a fresh load of the same job page.
     if not safe_get(driver, job.url):
+        _safe_url(driver)  # safe_get also returns False for a dead session.
         return ""
     if not _on_job_page(driver):
         safe_get(driver, job.url)
@@ -444,6 +440,9 @@ def apply_to_job(
     if callable(set_context):
         set_context(job)
 
+    click_attempted = False
+    accepted = False
+    outcome = None
     try:
         if not safe_get(driver, job.url):
             return _result(job, ApplyStatus.ERROR, "navigation_failed")
@@ -489,6 +488,7 @@ def apply_to_job(
             return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "external button: %s" % text)
 
         _watch_apply_calls(driver)
+        click_attempted = True
         try:
             button.click()
         except ElementClickInterceptedException as exc:
@@ -497,7 +497,8 @@ def apply_to_job(
 
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            refused, said = _server_refusal(driver)
+            debit, refused, said = _apply_response(driver)
+            accepted |= debit
             if refused:
                 return _result(job, refused, said)
             quota_message = _visible_message(driver, _QUOTA_XPATH)
@@ -515,13 +516,13 @@ def apply_to_job(
                 # The questionnaire's last answer sends the application, so Naukri's
                 # refusal of it (403009 once the day's quota is used) arrives here,
                 # while the page shows only a generic error toast.
-                refused, said = _server_refusal(driver)
+                debit, refused, said = _apply_response(driver)
+                accepted |= debit
                 if refused:
                     return _result(job, refused, said, False, outcome.answered, outcome.abstained)
                 # Naukri took the slot when it accepted the click; a questionnaire
                 # left unfinished does not give it back, so the ledger must count it
                 # or the next run spends another slot on the same question.
-                accepted = _server_accepted(driver)
                 if outcome.abstained > 0:
                     return _result(
                         job,
@@ -566,11 +567,9 @@ def apply_to_job(
                     outcome.abstained,
                 )
 
-            if _visible_message(driver, _SUCCESS_XPATH) or _applied_marker(driver):
-                verified, detail = verify_applied(driver)
-                if verified:
-                    return _result(job, ApplyStatus.APPLIED, detail, True)
-                return _result(job, ApplyStatus.ERROR, detail)
+            verified, detail = verify_applied(driver, timeout=0)
+            if verified:
+                return _result(job, ApplyStatus.APPLIED, detail, True)
             human_pause(0.25, 0.6)
 
         marker = _reload_and_check_applied(driver, job)
@@ -590,13 +589,15 @@ def apply_to_job(
                 if element.is_displayed()
             ]
         except WebDriverException as exc:
+            if session_lost(exc):
+                raise
             logger.debug("Could not inventory apply controls: %s", exc)
         return _result(
             job,
             ApplyStatus.ERROR,
             "application outcome was not verified (url=%s, controls=%s)"
             % (_safe_url(driver) or "unknown", controls or "none"),
-            _server_accepted(driver),
+            _apply_response(driver)[0] or accepted,
         )
     except (
         TimeoutException,
@@ -606,6 +607,11 @@ def apply_to_job(
     ) as exc:
         detail = "%s: %s" % (type(exc).__name__, exc)
         logger.error("Apply failed for job %s (%s)", job.job_id, detail)
+        if click_attempted and session_lost(exc):
+            return _result(job, ApplyStatus.NAUKRI_APPLY_UNCONFIRMED,
+                           "Session lost after attempting Apply; check Naukri before retrying. %s; %s" % (
+                               "quota debit observed" if accepted else "quota debit unknown", detail),
+                           accepted, outcome.answered if outcome else 0, outcome.abstained if outcome else 0)
         return _result(job, ApplyStatus.ERROR, detail)
 
 
