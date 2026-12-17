@@ -772,6 +772,23 @@ def test_resource_conflicts_allow_independent_agents_and_protect_shared_files():
     assert conflicts(resources("install"), news)
 
 
+def test_careers_reserves_the_host_browser_and_tracker_only_its_own_stage():
+    from web.runner import conflicts, resources_for
+
+    def pipeline(*args):
+        return resources_for(Command("flow", (sys.executable, "-m", "pipeline", "continue", *args)), "pipeline")
+
+    careers = pipeline("--only", "apply:careers", "--containers")
+    tracker = pipeline("--only", "tracker")
+    assert careers == {"pipeline:writer", "stage:apply:careers", "browser:main"}
+    assert conflicts(careers, resources_for(state.external_command(url="", retry_pending=True), "external"))
+    assert tracker == {"pipeline:writer", "stage:tracker"}
+    assert careers | tracker <= pipeline()
+    apply = pipeline("--only", "apply")
+    assert careers <= apply and not conflicts(apply, tracker)
+    assert "stage:apply:careers" not in pipeline("--only", "apply", "--skip", "apply:careers")
+
+
 def test_leads_stages_reserve_the_board_browsers_and_the_gmail_drafts():
     import importlib.util
     from web.runner import BOARDS, STAGES, conflicts, resources_for
@@ -800,10 +817,12 @@ def test_leads_stages_reserve_the_board_browsers_and_the_gmail_drafts():
     spec.loader.exec_module(commands)
     assert set(commands.STAGES) == set(STAGES) and {"inbox", "leads"} <= set(commands.GROUPS)
     command = commands.pipeline_command({"group": "leads"})
-    assert command.argv[-2:] == ("--only", "leads") and command.label == "Answer recruiter leads · continue"
+    assert command.label == "Answer recruiter leads · continue"
     assert commands.pipeline_command({"group": "inbox"}).label == "Board inboxes · continue"
     exact = commands.pipeline_command({"groups": ["inbox:naukri", "leads:mail"]})
-    assert exact.argv[-4:] == ("--only", "inbox:naukri", "--only", "leads:mail")
+    for argv, stages in ((command.argv, ["leads"]), (exact.argv, ["inbox:naukri", "leads:mail"])):
+        assert [argv[i + 1] for i, flag in enumerate(argv) if flag == "--only"] == stages
+        assert [argv[i + 1] for i, flag in enumerate(argv) if flag == "--cli"] == ["codex"]
 
 
 def test_parallel_resume_requests_keep_separate_job_descriptions(monkeypatch, tmp_path):

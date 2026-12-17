@@ -33,7 +33,8 @@ def test_pipeline_startup_selection_reserves_its_stage_and_shared_browser(select
 
 
 @pytest.mark.parametrize("selection", [
-    ("--skip", "apply:startups"), ("--skip", "apply"),
+    ("--skip", "apply:startups", "--skip", "read:replies"),
+    ("--skip", "apply", "--skip", "read:replies"),
     ("--only", "apply", "--skip", "apply:startups"),
     ("--only", "apply:cutshort"),
 ])
@@ -44,6 +45,18 @@ def test_pipeline_without_startups_does_not_block_a_direct_startup_run(selection
     assert "stage:apply:startups" not in selected
     assert "browser:lane:startups" not in selected
     assert not conflicts(selected, direct)
+
+
+@pytest.mark.parametrize("selection", [
+    ("--skip", "apply:startups"), ("--skip", "apply"), ("--only", "read:replies"),
+])
+def test_employer_reply_selection_reserves_shared_startup_browser(selection):
+    command = Command("Pipeline", (sys.executable, "-m", "pipeline", "continue", *selection))
+    selected = resources_for(command, "pipeline")
+    direct = resources_for(Command("Startups", (sys.executable, "-m", "startup_bot")), "startups")
+    assert "stage:apply:startups" not in selected
+    assert {"stage:read:replies", "browser:lane:startups", "email:drafts"} <= selected
+    assert conflicts(selected, direct)
 
 
 def test_private_paths_take_effect_without_changing_saved_profile_or_resume(tmp_path, monkeypatch):

@@ -23,8 +23,8 @@ from .answer_notifications import PREFIX as ANSWER_EVENT_PREFIX, MAX_EVENT_BYTES
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 READ_GRACE_S = 1.0
 BOARDS = ("naukri", "hirist", "instahyre", "cutshort", "wellfound")
-STAGES = ("learn", "research:resume", "research:companies", "outreach", "diagnose", "autofix", "leads:mail", "profile:linkedin",
-          "apply:startups", *(f"{group}:{board}" for group in ("inbox", "profile", "apply") for board in BOARDS),
+STAGES = ("learn", "research:resume", "research:companies", "outreach", "diagnose", "autofix", "read:replies", "leads:mail", "profile:linkedin",
+          "apply:startups", "apply:careers", "tracker", *(f"{group}:{board}" for group in ("inbox", "profile", "apply") for board in BOARDS),
           *(f"brief:{name}" for name in ("goal", "system-design", "papers", "tech-news", "companies", "repositories")))
 STUDY_STAGES = frozenset(('learn', 'brief:papers', 'brief:tech-news', 'brief:repositories'))
 BOARD_STAGE_GROUPS = ("inbox:", "profile:", "apply:")
@@ -32,6 +32,17 @@ BOARD_STAGE_GROUPS = ("inbox:", "profile:", "apply:")
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def selected_pipeline_stages(subcommand: str, args: tuple[str, ...] | list[str]) -> set[str]:
+    only = [args[i + 1] for i, value in enumerate(args[:-1]) if value == "--only"]
+    skip = [args[i + 1] for i, value in enumerate(args[:-1]) if value == "--skip"]
+    if subcommand in ("learn", "study"):
+        only = [subcommand]
+    def matches(stage, groups):
+        return any(stage == group or stage.startswith(group + ":")
+                   or group == "study" and stage in STUDY_STAGES for group in groups)
+    return {stage for stage in STAGES if (not only or matches(stage, only)) and not matches(stage, skip)}
 
 
 def resources_for(command: Command, action: str) -> frozenset[str]:
@@ -70,13 +81,7 @@ def resources_for(command: Command, action: str) -> frozenset[str]:
     subcommand = args[args.index("pipeline") + 1] if "pipeline" in args else "continue"
     if subcommand in ("status", "check"):
         return frozenset({f"pipeline:read:{subcommand}"})
-    only = [args[i + 1] for i, value in enumerate(args[:-1]) if value == "--only"]
-    skip = [args[i + 1] for i, value in enumerate(args[:-1]) if value == "--skip"]
-    if subcommand in ("learn", "study"):
-        only = [subcommand]
-    matches = lambda stage, groups: any(stage == group or stage.startswith(group + ":")
-                                       or group == "study" and stage in STUDY_STAGES for group in groups)
-    selected = [stage for stage in STAGES if (not only or matches(stage, only)) and not matches(stage, skip)]
+    selected = selected_pipeline_stages(subcommand, args)
     resources = {"pipeline:writer", *(f"stage:{stage}" for stage in selected)}
     if "--fresh" in args:
         resources.add("pipeline:reset")
@@ -86,6 +91,9 @@ def resources_for(command: Command, action: str) -> frozenset[str]:
                          if stage.startswith(BOARD_STAGE_GROUPS) and stage.split(':', 1)[1] in BOARD_LANES)
     if "profile:linkedin" in selected:
         resources.add("browser:linkedin")
+    if "read:replies" in selected:
+        # Employer replies can save Gmail drafts using the startup bot's browser.
+        resources.update(("email:drafts", "browser:lane:startups"))
     if "leads:mail" in selected:
         # It writes replies and drafts in the same Gmail account as the recruiter and company emails,
         # and without an app password it reads Gmail through the main browser profile.
