@@ -8,13 +8,13 @@
 #
 # Watch a bot (or sign in) at http://localhost:<port>/vnc.html: naukri 6081, linkedin 6082,
 # hirist 6083, instahyre 6084, cutshort 6085, wellfound 6086, startups 6087 (pipeline/lanes.py WATCH_PORTS).
-# The pipeline itself runs on your Mac, so the briefing agents can use claude and kiro and only
-# one process writes user/memory/.
+# With --containers, the pipeline and its Codex briefing agents stay on the host.
+# For Codex login inside the containers, see the Docker section in GUIDE.md.
 #
 # The repo is mounted at /app, so .env, user/ are shared with your machine. Each
 # container keeps its own Chrome profile in user/docker/browser/: a macOS profile does not open
-# in Linux Chromium. The claude CLI needs CLAUDE_CODE_OAUTH_TOKEN (run `claude setup-token` on
-# your Mac) or ANTHROPIC_API_KEY, in your shell or in .env.
+# in Linux Chromium. Standalone Claude commands still use CLAUDE_CODE_OAUTH_TOKEN (run
+# `claude setup-token` on your Mac) or ANTHROPIC_API_KEY, in your shell or in .env.
 #
 # `bots` is the older all-in-one container: the whole pipeline inside one container,
 #   docker compose run --rm --service-ports bots python3 -m pipeline run --bots 4
@@ -28,6 +28,7 @@ x-bot: &bot
   shm_size: 1gb
   volumes:
     - .:/app
+    - codex-home:/home/bot/.codex
 
 x-env: &env
   HEADLESS: "false"
@@ -110,6 +111,8 @@ services:
       <<: *env
       BROWSER_PROFILE_DIR: user/docker/browser/naukri
       LINKEDIN_BROWSER_PROFILE_DIR: user/docker/browser/linkedin
-      PIPELINE_AI_CLI: claude
       PIPELINE_BOTS: ${PIPELINE_BOTS:-4}
     ports: ["127.0.0.1:6080:6080", "127.0.0.1:5900:5900"]
+
+volumes:
+  codex-home:
