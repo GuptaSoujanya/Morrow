@@ -60,18 +60,24 @@ def test_every_bot_uses_one_effective_mode(configured_pipeline, monkeypatch,
     assert observed == [expected]
 
 
-def test_saved_preview_runs_callbacks_without_changing_checkpoint(configured_pipeline, monkeypatch):
+@pytest.mark.parametrize(('failing', 'expected'), [(None, run.EXIT_OK), ('hirist', run.EXIT_FAILED), ('careers', run.EXIT_OK)])
+def test_saved_preview_runs_callbacks_without_changing_checkpoint(configured_pipeline, monkeypatch, failing, expected):
     memory = Memory(run.MEMORY_DIR, DAY)
     memory.plan(["apply:naukri", "apply:cutshort"])
     memory.mark("apply:naukri", FAILED, "Previous sign-in expired", exit_code=2)
     before = {path.name: path.read_bytes() for path in run.MEMORY_DIR.iterdir() if path.is_file()}
     calls = []
-    monkeypatch.setattr(run.daily_boards, "main", lambda flags: calls.append((flags[0], flags)) or 0)
-    monkeypatch.setattr(run.daily_careers, "main", lambda flags: calls.append(("careers", flags)) or 0)
+    def preview(name, flags):
+        calls.append((name, flags))
+        return run.EXIT_FAILED if name == failing else run.EXIT_OK
+
+    monkeypatch.setattr(run.daily_boards, "main", lambda flags: preview(flags[0], flags))
+    monkeypatch.setattr(run.daily_careers, "main", lambda flags: preview('careers', flags))
     assert run.main(["continue", "--env", str(configured_pipeline), "--only", "apply",
-                     "--bots", "1", "--fresh", "--redo"], today=DAY) == 0
+                     "--bots", "1", "--fresh", "--redo"], today=DAY) == expected
     assert {name for name, _ in calls} == {"naukri", "hirist", "cutshort", "wellfound", "careers"}
     assert all("--dry-run" in flags for _, flags in calls)
+    assert all('--grant' not in flags for _, flags in calls)
     assert {path.name: path.read_bytes() for path in run.MEMORY_DIR.iterdir() if path.is_file()} == before
 
 

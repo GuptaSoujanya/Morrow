@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from common.memory import DAY_DONE, FAILED, Memory
+from common.models import Settings
 from common.run import EXIT_FAILED, EXIT_OK
 from outreach_tracker import __main__ as exporter
 from pipeline import run
@@ -25,6 +26,9 @@ def test_careers_starts_host_finals_and_tracker_follows_diagnose_after_failure(
 ) -> None:
     monkeypatch.setattr(run, "_outreach_on", lambda _: True)
     monkeypatch.setattr(run, "_replies_on", lambda _: "browser")
+    memory = Memory(memory.folder, date.today())
+    settings = Settings(db_path=str(memory.folder.parent / 'test.db'), daily_quota=50, target_applications=1)
+    monkeypatch.setattr(run.config, 'load_settings', lambda _: settings)
     args = run.parse_args(["--bots", "1"])
     args.today = memory.day
     calls: list[str] = []
@@ -33,7 +37,8 @@ def test_careers_starts_host_finals_and_tracker_follows_diagnose_after_failure(
         calls.append(name)
         return EXIT_FAILED if name == "apply:naukri" else EXIT_OK
 
-    stages = [s._replace(work=partial(record, s.name)) for s in run.build_stages(args, [])
+    monkeypatch.setattr(run.daily_boards, 'main', lambda flags: record(f'apply:{flags[0]}'))
+    stages = [s._replace(work=partial(record, s.name)) if s.final else s for s in run.build_stages(args, [])
               if s.final or s.name == "apply:naukri"]
     assert run.run_day(args, stages, memory) == EXIT_FAILED
     assert calls[:2] == ["apply:naukri", "apply:careers"]

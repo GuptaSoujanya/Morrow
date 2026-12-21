@@ -54,6 +54,7 @@ import argparse
 import importlib
 import logging
 import os
+import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -61,13 +62,13 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from common import memory as memory_module
+from common import config, memory as memory_module
 from common.browser_lanes import BOARD_LANES
 from common.pipeline_diagnostics import StageDiagnostics, sanitize_detail
 from common.run import (EXIT_BROWSER_LOCKED, EXIT_CONFIG, EXIT_FAILED, EXIT_OK, EXIT_QUOTA, configure_logging,
                         outside_run_window)
 
-from . import briefing, content, daily_boards, daily_careers, daily_reporting, lanes as lanes_module, learning
+from . import briefing, content, daily_boards, daily_careers, daily_reporting, lanes as lanes_module, learning, native_budget
 from common import os_compat, paths
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ MEMORY_DIR = memory_module.MEMORY_DIR
 WATCH_PAGE = paths.user_dir() / "docker" / "watch.html"
 AGENTS_AT_ONCE = 6  # cap concurrent research work; additional briefing stages queue
 _day_environment_lock = threading.RLock()
+_BUDGET_ERRORS = (OSError, ValueError, sqlite3.Error, RuntimeError)
 
 
 class Stage(NamedTuple):
@@ -85,6 +87,16 @@ class Stage(NamedTuple):
     outputs: Sequence[Path] = ()  # files the stage writes; a done stage whose file is gone runs again
     command: Sequence[str] = ()  # the same work as `python3 -m <command>`, for --bots N (pipeline/lanes.py)
     final: bool = False  # runs after all browser and research workers have finished
+
+
+def _native(stage: Stage) -> bool:
+    return (len(stage.command) >= 4 and stage.command[0] == 'pipeline.daily_boards'
+            and stage.name == f'apply:{stage.command[1]}' and stage.command[2] == '--target')
+
+
+def _remaining(snapshot: native_budget.NativeSnapshot, scope: dict[str, Stage]) -> int:
+    selected = sum(int(stage.command[3]) - snapshot.count(board) for board, stage in scope.items())
+    return max(0, min(native_budget.DAILY_TARGET - snapshot.total, selected))
 
 
 def _company_research(args):
@@ -348,6 +360,8 @@ def sync_applied(mem: memory_module.Memory, env: Optional[str]) -> None:
         return
     try:
         mem.sync_applied(ledger.applications_between(*memory_module.day_bounds_utc(mem.day)))
+    except sqlite3.Error as exc:
+        logger.warning("Could not read the ledger for today's companies: %s", exc)
     finally:
         ledger.close()
 
@@ -406,6 +420,36 @@ def run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.Me
 
 
 def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.Memory) -> int:
+    native = {s.command[1]: s for s in stages if _native(s) and not args.dry_run}
+    if not native or mem.day != date.today():
+        return _run_selected(args, stages, mem, {})
+    # Take admission before even --fresh/--redo changes the active coordinator's checkpoint.
+    try:
+        with native_budget.admission(args.env) as admitted:
+            if not admitted:
+                logger.error('[pipeline] Native admission unavailable; no work started. Retry after the active run.')
+                return EXIT_FAILED
+            return _run_selected(args, stages, mem, native)
+    except _BUDGET_ERRORS as exc:
+        logger.error('[pipeline] Native workflow stopped: %s', sanitize_detail(str(exc)))
+        return EXIT_FAILED
+
+
+def _run_selected(args: argparse.Namespace, stages: List[Stage], mem: memory_module.Memory,
+                  native: dict[str, Stage]) -> int:
+    def log_native_total() -> int:
+        if not native:
+            return EXIT_OK
+        try:
+            total = native_budget.read_snapshot(args.env, mem.day).total
+        except _BUDGET_ERRORS as exc:
+            logger.error('[pipeline] Native total and shortfall unavailable for %s: %s', mem.day, sanitize_detail(str(exc)))
+            return EXIT_FAILED
+        target = native_budget.DAILY_TARGET
+        logger.info('[pipeline] Native applications for %s (all boards today): %d/%d confirmed; shortfall %d',
+                    mem.day, total, target, max(0, target - total))
+        return EXIT_OK
+
     if args.fresh and not args.dry_run:
         mem.reset_day()
     run_options = {"cli": getattr(args, "cli", None) or learning.DAILY_CLI,
@@ -429,7 +473,7 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
         if any(s.name == 'research:companies' for s in stages) and (
                 _companies_left(args) or any(s.name.startswith('apply:') and not mem.is_done(s.name) for s in stages)):
             mem.mark('research:companies', memory_module.PENDING, 'Research remaining employers after applications')
-        upstream_pending = False
+        upstream_pending = any(not mem.is_done(s.name) for s in native.values())
         for stage in stages:
             if not mem.is_done(stage.name):
                 upstream_pending = True
@@ -442,24 +486,28 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
             else:
                 logger.info("[pipeline] those stages are already done today; left: %s.", ", ".join(mem.left()))
             print(mem.markdown(), end="")
-            return EXIT_OK
+            return log_native_total()
     failed = []
+    succeeded: set[str] = set()
     lock = threading.Lock()
 
-    def one(stage: Stage) -> int:
-        if not args.dry_run and mem.is_done(stage.name):
+    def one(stage: Stage, *, top_up: bool = False) -> int:
+        if not top_up and not args.dry_run and mem.is_done(stage.name):
             logger.info("[pipeline] %s already done today; skipping.", stage.name)
             return EXIT_OK
         logger.info("[pipeline] %s ...", stage.name)
         if not args.dry_run:
             mem.mark(stage.name, memory_module.RUNNING, run_options=run_options)
-        if (not args.dry_run and stage.name.startswith("apply:") and getattr(args, "date", None)
-                and args.date != date.today()):
+        checkpoint_day = getattr(args, 'date', None) or (mem.day if _native(stage) else None)
+        if not args.dry_run and stage.name.startswith('apply:') and checkpoint_day not in (None, date.today()):
             code, detail = EXIT_CONFIG, "Live applications require today's local checkpoint date."
         else:
             code, detail = _run(stage.name, stage.work)
         if args.dry_run:
             logger.info("[pipeline] %s (dry run): exit %s", stage.name, code)
+            if code != EXIT_OK and _native(stage):
+                with lock:
+                    failed.append(stage.name)
             return code
         if code == EXIT_OK and not all(Path(p).exists() for p in stage.outputs):
             code, detail = EXIT_FAILED, "exited 0 but wrote no %s" % ", ".join(str(p) for p in stage.outputs)
@@ -474,6 +522,8 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
         with lock:
             if code != EXIT_OK:
                 failed.append(stage.name)
+            elif _native(stage):
+                succeeded.add(stage.name)
             if stage.name.split(":")[0] == "apply":
                 sync_applied(mem, args.env)
             if stage.parallel:
@@ -487,6 +537,44 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
     agents = [s for s in stages if s.parallel and not s.final]
     final = [s for s in stages if s.final]
     learned = threading.Event()
+
+    def accounting_failure(names: Sequence[str], exc: Exception) -> None:
+        detail = sanitize_detail(f'Cannot account for native applications; stopped native grants: {exc}')
+        logger.error('[pipeline] %s', detail)
+        for name in names:
+            mem.mark(name, memory_module.FAILED, detail, exit_code=EXIT_FAILED)
+            failed.append(name)
+
+    initial_targets: dict[str, int] = {}
+
+    def granted_stage(stage: Stage, count: int, grant: int, *, top_up: bool = False) -> Stage:
+        module, board, flag, _, *options = stage.command
+        start, end = native_budget.day_bounds(mem.day)
+        flags = [board, flag, str(count + grant), *options, '--grant', str(grant),
+                 '--budget-start', start.isoformat(), '--budget-end', end.isoformat(), '--budget-day', mem.key]
+        if top_up:
+            flags.append('--top-up')
+        return stage._replace(command=(module, *flags), work=lambda: daily_boards.main(flags))
+
+    pending = {b: s for b, s in native.items() if not mem.is_done(s.name)}
+    if pending:
+        try:
+            before = native_budget.read_snapshot(args.env, mem.day)
+            room = _remaining(before, native)
+            capped = {}
+            for board, stage in pending.items():
+                count = before.count(board)
+                grant = max(0, min(room, before.headroom(board), int(stage.command[3]) - count))
+                capped[stage.name] = (granted_stage(stage, count, grant) if grant else
+                                      stage._replace(command=(), work=lambda: EXIT_OK))
+                if grant:
+                    initial_targets[board] = count + grant
+                    room -= grant
+            browser = [capped.get(s.name, s) for s in browser if not _native(s) or s.name in capped]
+        except _BUDGET_ERRORS as exc:
+            initial_targets.clear()
+            accounting_failure([s.name for s in pending.values()], exc)
+            browser = [s for s in browser if not _native(s)]
 
     def learn() -> None:
         try:
@@ -504,8 +592,13 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
     # --containers: every site at once, each in its own container.
     containers = bool(getattr(args, "containers", False)) and bool(browser)
     wanted = args.bots or 0
-    lanes = (isolated_lanes(args, browser) if (wanted != 1 or containers) and browser
-             else [own_profile_stages(args, browser)])
+
+    def route(batch: List[Stage]) -> List[List[Stage]]:
+        if (wanted != 1 or containers) and batch:
+            return isolated_lanes(args, batch)
+        return [own_profile_stages(args, batch)]
+
+    lanes = route(browser)
     workers = len(lanes) if (containers or not wanted) else wanted
     if containers:
         show(args, [lanes_module.lane_of(stages[0].name) for stages in lanes if stages])
@@ -533,6 +626,32 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
         futures += [pool.submit(agent, stage) for stage in agents]
         for future in futures:
             future.result()
+
+    candidates = [board for board in initial_targets if native[board].name in succeeded]
+    while candidates:
+        if mem.day != date.today():
+            break
+        try:
+            if not getattr(args, 'ignore_window', False) and outside_run_window(config.load_settings(args.env)):
+                logger.info('[pipeline] Native top-up stopped: run window closed.')
+                break
+            current = native_budget.read_snapshot(args.env, mem.day)
+            room = _remaining(current, native)
+            candidates = [b for b in candidates if current.count(b) >= initial_targets[b] and current.headroom(b) > 0]
+            if not candidates or not room:
+                break
+            share = (room + len(candidates) - 1) // len(candidates)
+            board = min(candidates, key=lambda b: min(share, current.headroom(b)))
+            grant = min(share, current.headroom(board))
+        except _BUDGET_ERRORS as exc:
+            accounting_failure([native[b].name for b in candidates], exc)
+            break
+        candidates.remove(board)
+        stage = granted_stage(native[board], current.count(board), grant, top_up=True)
+        logger.info('[pipeline] %s: granting up to %d additional native confirmations.', stage.name, grant)
+        one(route([stage])[0][0], top_up=True)
+
+    summary_code = log_native_total()
     for stage in final:
         if stage.name == 'autofix' and 'diagnose' in failed:
             mem.mark(stage.name, memory_module.PENDING, 'Waiting for a successful diagnosis')
@@ -543,7 +662,7 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
             if left:
                 mem.mark(stage.name, memory_module.PENDING, '%d employers left; each continuation researches up to 10. Failed research can be retried in Companies.' % left)
     if args.dry_run:
-        return EXIT_OK
+        return EXIT_FAILED if failed else EXIT_OK
     if agents:
         write_index(mem)
     check_day(mem, [s.name for s in stages])
@@ -557,7 +676,7 @@ def _run_day(args: argparse.Namespace, stages: List[Stage], mem: memory_module.M
     else:
         logger.info("[pipeline] the day is done: %d companies applied to.", len(mem.today["applied"]))
     logger.info("[pipeline] briefing: %s", briefing.folder_for(mem.day) / "README.md")
-    return EXIT_OK
+    return summary_code
 
 
 def show(args: argparse.Namespace, sites: List[str]) -> None:
