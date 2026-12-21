@@ -31,6 +31,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 from . import browser_agent, page_brain
+from .referral_links import career_url, posting_url
 from common.answers import _NOT_FOR_JUDGEMENT, facts_fingerprint, match_option
 from common.browser import human_pause, human_type, safe_get
 from common.ledger import Ledger
@@ -426,6 +427,10 @@ _CONTROL_TEXT_SCRIPT = (
 
 class ExternalError(RuntimeError):
     """The company site could not be worked with at all."""
+
+
+class _ReferralPostingChanged(ExternalError):
+    pass
 
 
 @dataclass
@@ -2038,6 +2043,7 @@ def apply_here(
     dry_run: bool,
     *,
     career_allowed: Callable[[], bool] | None = None,
+    referral_posting: str = "",
 ) -> ExternalResult:
     """Apply on the page the browser is showing; never submit a half-filled form."""
     url = _current_url(driver)
@@ -2059,7 +2065,7 @@ def apply_here(
         return result
     try:
         return _apply_native_form(driver, job, profile, answer_engine, settings, resume_pdf, dry_run, result,
-                                  career_allowed=career_allowed)
+                                  career_allowed=career_allowed, referral_posting=referral_posting)
     except _HumanVerification as check:
         if check.outcome is not None:
             result.filled += check.outcome.filled
@@ -2084,10 +2090,11 @@ _SAVED_SESSION_REQUIRED = (
 def _apply_native_form(
     driver: Any, job: JobPosting, profile: Profile, answer_engine: Any, settings: Settings,
     resume_pdf: Optional[Path], dry_run: bool, result: ExternalResult,
-    *, career_allowed: Callable[[], bool] | None = None,
+    *, career_allowed: Callable[[], bool] | None = None, referral_posting: str = "",
 ) -> ExternalResult:
     from .accounts import sign_in
     from .cold_email import harvest_contacts
+    from .platforms import BROWSER_GONE
 
     url, ats = result.url, result.ats
 
@@ -2095,6 +2102,11 @@ def _apply_native_form(
         current = _current_url(driver)
         return bool(_direct_ats(current)) and urlparse(current).hostname == urlparse(url).hostname
 
+    def require_referral_posting() -> None:
+        if referral_posting and posting_url(_current_url(driver)) != referral_posting:
+            raise _ReferralPostingChanged
+
+    require_referral_posting()
     _require_no_human_check(driver, discover_fields(driver))
     harvest_contacts(driver, job, settings, "career page %s" % (urlparse(url).netloc or ats or "the employer"))
     said = already_applied(driver)
@@ -2116,6 +2128,7 @@ def _apply_native_form(
         return result
 
     fields = application_fields(reveal_form(driver))
+    require_referral_posting()
     recipient = mailbox(driver)
     if recipient:
         result.url = _current_url(driver)
@@ -2135,6 +2148,7 @@ def _apply_native_form(
                 result.detail = "this employer takes applications by email only: %s" % address
                 return result
             fields, stuck = find_form_with_help(driver, job, settings, answer_engine)
+            require_referral_posting()
             if stuck.startswith("the posting is gone"):
                 result.status, result.detail = GONE, stuck
                 return result
@@ -2183,10 +2197,12 @@ def _apply_native_form(
     writer = long_answer_writer(settings, answer_engine, job)
     saw_file_input = False
     for page in range(1, MAX_PAGES + 1):
+        require_referral_posting()
         if career_allowed is not None and not on_career_site():
             result.detail = "the form left the supported careers host; finish this one by hand"
             return result
         outcome = fill_form(driver, fields, profile, answer_engine, resume_pdf, writer, settings, guard_verification=True)
+        require_referral_posting()
         result.filled += outcome.filled
         result.missing = outcome.missing
         saw_file_input = saw_file_input or any(item.kind == "file" for item in fields)
@@ -2202,8 +2218,10 @@ def _apply_native_form(
                 len(outcome.skipped),
             )
             fields = application_fields(settled_fields(driver, guard_verification=True))
+            require_referral_posting()
             outcome = fill_form(driver, fields, profile, answer_engine, None, writer, settings,
                                 insist=True, guard_verification=True)
+            require_referral_posting()
             result.filled += outcome.filled
             result.missing = outcome.missing
         if result.missing:
@@ -2217,10 +2235,14 @@ def _apply_native_form(
             result.status = DRY_RUN
             result.detail = "dry run: page %d filled (%d fields), the next page was not opened" % (page, len(result.filled))
             return result
+        require_referral_posting()
         moved, problem = next_page(driver, step, guard_verification=True)
-        if (not moved and problem.startswith("the site reported")
-                and repair_refused(driver, answer_engine, problem, guard_verification=True)):
-            moved, problem = next_page(driver, step, guard_verification=True)
+        if not moved and problem.startswith("the site reported"):
+            require_referral_posting()
+            if repair_refused(driver, answer_engine, problem, guard_verification=True):
+                require_referral_posting()
+                moved, problem = next_page(driver, step, guard_verification=True)
+        require_referral_posting()
         if not moved:
             result.detail = "page %d did not move on: %s" % (page, problem)
             return result
@@ -2254,22 +2276,25 @@ def _apply_native_form(
     submitted_fields = discover_fields(driver)
     _require_no_human_check(driver, submitted_fields)
     if career_allowed is not None and not (on_career_site() and career_allowed()):
+        require_referral_posting()
         result.detail = "the careers host or run allowance changed before Submit; nothing sent"
         return result
+    require_referral_posting()
+    # A click that raises may already have submitted the form; never replay it.
     try:
-        # A click that raises may already have submitted the form; never replay it.
-        submit.click()
-        confirmed, detail = wait_for_confirmation(driver, CONFIRM_WAIT_S)
-        if not confirmed and not detail.startswith("the site reported"):
-            quote = _confirmed_by_brain(driver, job, settings, answer_engine)
-            if quote:
-                confirmed, detail = True, "the site says (read by the page brain): %s" % quote
-        refused = _submit_refused(driver, detail, submitted_fields) if not confirmed else ""
-    except _HumanVerification as check:
-        result.status = ApplyStatus.ERROR
-        result.detail = "Submit was clicked but %s" % _describe_human_check(driver, settings, result, check)
-        return result
-    except WebDriverException as exc:
+        try:
+            submit.click()
+            confirmed, detail = wait_for_confirmation(driver, CONFIRM_WAIT_S)
+            if not confirmed and not detail.startswith("the site reported"):
+                quote = _confirmed_by_brain(driver, job, settings, answer_engine)
+                if quote:
+                    confirmed, detail = True, "the site says (read by the page brain): %s" % quote
+            refused = _submit_refused(driver, detail, submitted_fields) if not confirmed else ""
+        except _HumanVerification as check:
+            result.status = ApplyStatus.ERROR
+            result.detail = "Submit was clicked but %s" % _describe_human_check(driver, settings, result, check)
+            return result
+    except BROWSER_GONE as exc:
         result.status = ApplyStatus.ERROR
         result.detail = "Submit was clicked but the browser then failed: %s" % type(exc).__name__
         return result
@@ -2375,6 +2400,44 @@ def apply_on_company_site(
 
 
 SAME_SITE_WAITING = "another posting on this site is already waiting"
+NATIVE_REFERRAL = "native referral"
+
+
+def native_referral(settings: Settings, job: JobPosting, profile: Profile, *, url: str = "",
+                    controls: Sequence[Any] = (), dry_run: bool = False) -> ApplyResult:
+    """Record only the destination already visible to a native worker, never visit it."""
+    from .platforms import BOARDS
+
+    result = ApplyResult(job.job_id, job.url, ApplyStatus.EXTERNAL_SKIPPED, "off-board Apply skipped")
+    if dry_run or settings.dry_run:
+        return replace(result, status=DRY_RUN)
+    origin = posting_url(job.url)
+    if not (re.fullmatch(r"https://(?:www\.)?naukri\.com/job-listings-[\w.-]+", origin)
+            or any(re.match(board.job_link, origin) for board in BOARDS.values())):
+        return result
+    urls = [url]
+    for control in controls:
+        try:
+            urls.append(control.get_attribute("href") or "")
+        except WebDriverException:
+            continue
+    links = {link for value in urls if (link := posting_url(value))}
+    sites = {site for link in links if (site := career_url(link, _direct_ats(link)))}
+    own = guardrails.guard_job(profile, job) or next((name for link in links
+            if (name := guardrails.own_company(profile, url=link))), "")
+    if own:
+        return replace(result, status=ApplyStatus.OWN_COMPANY, detail=guardrails.refusal(own))
+    site = sites.pop() if len(sites) == 1 else ""
+    why = ("Direct career link; no application attempted." if site else
+           "Resolve the company-site link manually from the original posting; no company-site attempt.")
+    clean_job = replace(job, url=origin, title=_clean(job.title).replace('|', ' '),
+                        company=_clean(job.company).replace('|', ' '))
+    record_company_site(settings, clean_job, ExternalResult(NATIVE_REFERRAL, site, detail=why))
+    return result
+
+
+def _native_entry(entry: Dict[str, str]) -> bool:
+    return entry.get("source") == NATIVE_REFERRAL or entry.get("status") == NATIVE_REFERRAL
 
 
 def site_already_waiting(settings: Settings, url: str, agent: bool = False) -> str:
@@ -2385,45 +2448,68 @@ def site_already_waiting(settings: Settings, url: str, agent: bool = False) -> s
     waiting = [
         entry
         for entry in pending_company_sites(settings)
-        if (urlparse(str(entry.get("site") or "")).netloc or "").casefold() == host
+        if not _native_entry(entry) and (urlparse(str(entry.get("site") or "")).netloc or "").casefold() == host
     ]
     if not waiting or any(retryable(entry, agent=agent) for entry in waiting):
         return ""
     return str(waiting[-1].get("why") or "something only you can finish")
 
 
-def record_company_site(settings: Settings, job: JobPosting, result: ExternalResult) -> Path:
+def record_company_site(settings: Settings, job: JobPosting, result: ExternalResult, *, referral_posting: str = "") -> Path:
     """Append the half-done application to user/inputs/company_sites.md for a person."""
     path = Path(settings.data_dir or paths.user("inputs")) / "company_sites.md"
     header = (
         "# Applications on company websites that need you\n\n"
-        "The bot opened these from Naukri's \"Apply on company site\" button, filled\n"
-        "what it could and stopped short of submitting. Finish each one by hand, or\n"
+        "For native referrals, Site is the original career posting. The Naukri field\n"
+        "is the original board posting. For unfinished forms, review the status, or\n"
         "answer the open questions in answers.txt and run\n"
         "`python3 -m sites_bot.external --url <site link> --title \"...\" --company \"...\"`.\n"
         "Delete an entry once you have applied; the bot drops it itself when it\n"
         "finishes one, and replaces it when it tries the same job again.\n"
     )
-    entry = [
-        "",
-        "## %s | %s | %s" % (datetime.now().strftime("%Y-%m-%d %H:%M"), job.company or "Unknown company", job.title or "Role"),
-        "- Status: %s" % ("needs you" if result.status == ApplyStatus.EXTERNAL_MANUAL else result.status),
-        "- Why: %s" % (result.detail or "-"),
-        "- Site: %s" % (result.url or "-"),
-        "- Naukri: %s" % (job.url or "-"),
-    ]
+    discovery = result.status == NATIVE_REFERRAL
+    fields = {"Status": "needs you" if result.status == ApplyStatus.EXTERNAL_MANUAL else result.status,
+              "Why": result.detail or "-", "Site": result.url or "-", "Naukri": job.url or "-"}
+    if discovery or referral_posting:
+        fields.update({"Source": NATIVE_REFERRAL, "Job ID": job.job_id})
+        fields["Site"] = referral_posting or fields["Site"]
     if result.resume:
-        entry.append("- Resume to send: %s" % result.resume)
+        fields["Resume to send"] = result.resume
     if result.filled:
-        entry.append("- Already filled: %s" % ", ".join(result.filled))
+        fields["Already filled"] = ", ".join(result.filled)
     if result.missing:
-        entry.append("- Left for you: %s" % "; ".join(result.missing))
+        fields["Left for you"] = "; ".join(result.missing)
+    site_key = posting_url(fields["Site"])
     try:
         with locked_file(path) as target:
             head, blocks = _read_company_sites(target)
-            blocks = [block for block in blocks if not _same_job(block, job)]
-            blocks.append("\n".join(entry[1:]) + "\n")
-            _write_company_sites(target, head or header, blocks)
+            kept = []
+            for block in blocks:
+                prior = _company_entry(block)
+                same_origin = _same_job(block, job)
+                if discovery:
+                    same_origin |= (job_from_entry(prior).job_id == job.job_id
+                                    or posting_url(prior.get('naukri', '').split('?', 1)[0]) == job.url)
+                same_site = bool(site_key and posting_url(prior.get('site', '').split('?', 1)[0]) == site_key)
+                if not same_origin and not (same_site and (discovery or _native_entry(prior))):
+                    kept.append(block)
+                    continue
+                if _uncertain_submission(prior):
+                    return path
+                if discovery:
+                    if not (same_origin and prior.get('status') == NATIVE_REFERRAL and prior.get('site') == '-' and result.url):
+                        return path
+                elif _native_entry(prior):
+                    fields.update({"Source": NATIVE_REFERRAL, "Site": posting_url(prior.get("site", "")) or "-",
+                                   "Naukri": prior.get("naukri") or job.url,
+                                   "Job ID": prior.get("job id") or job.job_id})
+            if referral_posting and len(kept) == len(blocks):
+                return path  # The original referral was removed during the visit.
+            title = "## %s | %s | %s" % (datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                         job.company or "Unknown company", job.title or "Role")
+            lines = [title, *(f"- {key}: {value}" for key, value in fields.items())]
+            kept.append("\n".join(" ".join(line.splitlines()) for line in lines) + "\n")
+            _write_company_sites(target, head or header, kept)
     except OSError as exc:
         logger.warning("Could not write %s: %s", path, exc)
     return path
@@ -2456,33 +2542,29 @@ def _write_company_sites(path: Path, head: str, blocks: List[str]) -> None:
 
 
 def _same_job(block: str, job: JobPosting) -> bool:
-    return bool(job.url) and ("\n- Naukri: %s\n" % job.url) in block + "\n"
+    return bool(job.url) and (("\n- Naukri: %s\n" % job.url) in block + "\n"
+                              or ("\n- Job ID: %s\n" % job.job_id) in block + "\n")
 
 
 def pending_company_sites(settings: Settings) -> List[Dict[str, str]]:
     """Entries still listed in user/inputs/company_sites.md, newest last."""
     path = Path(settings.data_dir or paths.user("inputs")) / "company_sites.md"
     try:
-        text = path.read_text(encoding="utf-8")
+        _, blocks = _read_company_sites(path)
     except OSError:
         return []
-    entries = []  # type: List[Dict[str, str]]
-    for block in re.split(r"\n(?=## )", text):
-        if not block.startswith("## "):
-            continue
-        lines = block.splitlines()
-        head = [part.strip() for part in lines[0][3:].split("|")]
-        entry = {
-            "when": head[0] if head else "",
-            "company": head[1] if len(head) > 1 else "",
-            "title": head[2] if len(head) > 2 else "",
-        }
-        for line in lines[1:]:
-            if line.startswith("- ") and ":" in line:
-                key, value = line[2:].split(":", 1)
-                entry[key.strip().lower()] = value.strip()
-        entries.append(entry)
-    return entries
+    return [_company_entry(block) for block in blocks]
+
+
+def _company_entry(block: str) -> Dict[str, str]:
+    lines = block.splitlines()
+    head = [part.strip() for part in lines[0][3:].split("|")]
+    entry = {"when": head[0], "company": head[1] if len(head) > 1 else "", "title": head[2] if len(head) > 2 else ""}
+    for line in lines[1:]:
+        if line.startswith("- ") and ":" in line:
+            key, value = line[2:].split(":", 1)
+            entry[key.strip().lower()] = value.strip()
+    return entry
 
 
 # Entries waiting on something only you can give: your answers, a code from your
@@ -2525,12 +2607,18 @@ _NEVER_AGAIN = re.compile(
 _NOW_HANDLED = re.compile(r"stays disabled until every question is answered|ERR_ACCESS_DENIED", re.I)
 
 
+def _uncertain_submission(entry: Dict[str, str]) -> bool:
+    why = entry.get("why", "").casefold()
+    return ("submit was clicked" in why or "browser agent did not report" in why
+            or entry.get("status") == ApplyStatus.NAUKRI_APPLY_UNCONFIRMED)
+
+
 def retryable(entry: Dict[str, str], agent: bool = False) -> bool:
     """Whether another try can get further: the bot stopped on its own side, or the agent can clear the wall."""
     why = entry.get("why", "")
-    if not entry.get("site"):
+    if not entry.get("site") or (_native_entry(entry) and entry.get("site") == "-"):
         return False
-    if (why == _SAVED_SESSION_REQUIRED or why.casefold().startswith("submit was clicked")
+    if (why == _SAVED_SESSION_REQUIRED or _uncertain_submission(entry)
             or page_brain.human_verification_stop(why)):
         return False
     if _NOW_HANDLED.search(why):
@@ -2544,7 +2632,7 @@ def job_from_entry(entry: Dict[str, str]) -> JobPosting:
     naukri = entry.get("naukri", "")
     number = re.search(r"(\d{9,})/?$", naukri)
     return JobPosting(
-        job_id=number.group(1) if number else naukri or entry.get("site", ""),
+        job_id=entry.get("job id") or (number.group(1) if number else naukri or entry.get("site", "")),
         url=naukri or entry.get("site", ""),
         title=entry.get("title", ""),
         company=entry.get("company", ""),
@@ -2591,7 +2679,7 @@ def ranked_pending_careers(
         except ValueError:
             continue
         for board in BOARDS.values():
-            if origin == (urlparse(board.home).hostname or "").removeprefix("www."):
+            if not entry.get("job id") and origin == (urlparse(board.home).hostname or "").removeprefix("www."):
                 job = replace(job, job_id=board_job_id(board, job.url))
                 break
         key = company_key(job.company)
@@ -2654,6 +2742,19 @@ def retry_pending(
             break
         if not retryable(entry, settings.browser_agent):
             continue
+        referral_posting = ""
+        if _native_entry(entry):
+            # Only the ranked, opted-in pass can consume a native discovery. A
+            # newer hold or removal must win over the pass's earlier snapshot.
+            if career_pass is None or entry not in pending_company_sites(settings):
+                continue
+            from .application_brain import blocked
+            if job.job_id in ledger.sent_unconfirmed() | ledger.waiting_on_you(facts) or blocked(settings, job):
+                continue
+            target = posting_url(entry["site"])
+            referral_posting = career_url(target, _direct_ats(target))
+            if not referral_posting:
+                continue
         if career_pass is not None and (not _direct_ats(entry["site"]) or ledger.has_applied(job.job_id)):
             continue
         company = (entry.get("company") or "").casefold()
@@ -2671,26 +2772,33 @@ def retry_pending(
             continue
         if company in walls:
             # Same company, same wall: the entry gets today's reason without another visit.
-            record_company_site(settings, job, replace(walls[company], url=entry["site"]))
+            if not referral_posting:
+                record_company_site(settings, job, replace(walls[company], url=entry["site"]))
             continue
+        visit_url = referral_posting or entry["site"]
         if career_pass is not None:
-            target = entry["site"].split("#", 1)[0]
-            if target in targets:
+            target_key = visit_url.split("#", 1)[0]
+            if target_key in targets:
                 continue
-            targets.add(target)
+            targets.add(target_key)
         sent = Path(entry.get("resume to send", ""))
         resume_pdf = sent if entry.get("resume to send") and sent.is_file() else base_pdf
-        logger.info("[retry %d] %s @ %s: %s", counts["tried"] + 1, job.title, job.company, entry["site"])
+        logger.info("[retry %d] %s @ %s: %s", counts["tried"] + 1, job.title, job.company, visit_url)
         counts["tried"] += 1
         set_context = getattr(answer_engine, "set_job_context", None)
         if callable(set_context):
             set_context(job)
         result = None  # type: Optional[ExternalResult]
         try:
-            if safe_get(driver, entry["site"]):
+            if safe_get(driver, visit_url):
                 human_pause(1.5, 3.0)
                 if career_pass is None:
                     result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run)
+                elif referral_posting:
+                    if posting_url(_current_url(driver)) != referral_posting:
+                        raise _ReferralPostingChanged
+                    result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run,
+                                        career_allowed=career_pass.allowed, referral_posting=referral_posting)
                 elif _direct_ats(_current_url(driver)) == _direct_ats(entry["site"]):
                     result = apply_here(driver, job, profile, answer_engine, settings, resume_pdf, dry_run,
                                         career_allowed=career_pass.allowed)
@@ -2700,6 +2808,8 @@ def retry_pending(
                     result = browser_agent.take_over(driver, job, profile, settings, resume_pdf, dry_run, result)
             else:
                 logger.info("      -> could not open the site")
+        except _ReferralPostingChanged:
+            logger.info("      -> the browser left the saved referral posting; left pending")
         except WebDriverException as exc:
             logger.warning("      -> browser error: %s", " ".join(str(exc).split())[:200])
         if result is not None:
@@ -2717,7 +2827,7 @@ def retry_pending(
                 forget_company_site(settings, job)
             elif result.status in (ApplyStatus.EXTERNAL_MANUAL, ApplyStatus.ERROR):
                 counts["still waiting"] += 1
-                record_company_site(settings, job, result)
+                record_company_site(settings, job, result, referral_posting=referral_posting)
                 if career_pass is not None:
                     ledger.record_attempt(result.to_apply_result(job), title=job.title, company=job.company, facts=facts)
                     if "submit was clicked" in result.detail.casefold():
