@@ -8,6 +8,7 @@ import pytest
 from common import assist, browser, config, ledger, llm, profile, report
 from common.models import ApplyResult, ApplyStatus, JobPosting, LoginResult, Profile, ScoredJob, Settings
 from naukri_bot import apply, auth, cli, early_access, ranking, sources, update_profile
+from pipeline import daily_boards
 from sites_bot import cold_email, external
 
 
@@ -119,6 +120,8 @@ def test_verified_headline_runs_only_native_lane_and_reports(
     ranked = [ScoredJob(job=job, score=99 - index, llm_score=None if mode == "ranking-outage" else 99 - index)
               for index, job in enumerate(jobs)]
     driver = SimpleNamespace(window_handles=["main"], quit=Mock())
+    progress = Mock(wraps=ledger.Ledger.progress_run)
+    monkeypatch.setattr(ledger.Ledger, "progress_run", progress)
 
     def build_client(settings: Settings) -> llm.LLMClient:
         assert settings.llm_backend == "codex-cli"
@@ -143,7 +146,11 @@ def test_verified_headline_runs_only_native_lane_and_reports(
     monkeypatch.setattr(auth, "ensure_logged_in", Mock(return_value=LoginResult(ok=True)))
     monkeypatch.setattr(sources, "collect_candidates", lambda *args: search())
     monkeypatch.setattr(ranking, "rank", Mock(return_value=ranked))
-    monkeypatch.setattr(apply, "apply_to_job", lambda driver, job, *args: simulate_apply(job))
+    def apply_with_policy(driver, job, profile, engine, settings):
+        assert not settings.native_board_only and not engine.settings.native_board_only
+        return simulate_apply(job)
+
+    monkeypatch.setattr(apply, "apply_to_job", apply_with_policy)
     monkeypatch.setattr(external, "apply_on_company_site", Mock(side_effect=AssertionError("company fallback")))
     monkeypatch.setattr(external.browser_agent, "take_over", Mock(side_effect=AssertionError("browser takeover")))
     monkeypatch.setattr(early_access, "share_all", Mock(side_effect=AssertionError("early access share")))
@@ -157,3 +164,88 @@ def test_verified_headline_runs_only_native_lane_and_reports(
     refresh.assert_called_once()
     assert refresh.call_args.args[0].dry_run == preview
     assert saved_settings.external_apply and saved_settings.browser_agent
+    assist.run_pass.assert_not_called()
+    progress.assert_not_called()
+    with ledger.open_ledger(saved_settings) as db:
+        record, = db.runs_between("0000", "9999")
+    assert record["finished_at"] and not record["summary"]["native_board_only"]
+
+
+@pytest.mark.parametrize(
+    ("model_scores", "threshold", "quota", "expected_exit"),
+    [
+        pytest.param((None,), 0.0, False, cli.EXIT_FAILED, id="zero-model-scores"),
+        pytest.param((90.0, None), 0.75, False, cli.EXIT_FAILED, id="partial-coverage"),
+        pytest.param((), 0.75, False, cli.EXIT_OK, id="no-matching-roles"),
+        pytest.param((None,), 0.0, True, cli.EXIT_QUOTA, id="quota-takes-priority"),
+    ],
+)
+def test_daily_naukri_reports_ranking_block_without_applying(
+    saved_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+    model_scores: tuple[float | None, ...], threshold: float, quota: bool, expected_exit: int,
+) -> None:
+    saved_settings.min_llm_rank_coverage = threshold
+    monkeypatch.chdir(Path(saved_settings.data_dir))
+    monkeypatch.setattr(config, "load_settings", lambda env, overrides=None: replace(saved_settings, **(overrides or {})))
+    monkeypatch.setattr(daily_boards, "configure_logging", Mock())
+    jobs = [
+        JobPosting(job_id=str(i), url=f"https://example.test/{i}", title="Role", posted_days_ago=1)
+        for i in range(max(1, len(model_scores)))
+    ]
+    ranked = [ScoredJob(job=job, score=90.0, llm_score=score) for job, score in zip(jobs, model_scores)]
+    simulate_apply = Mock(side_effect=AssertionError("unexpected application"))
+    refresh = Mock()
+    monkeypatch.setattr(llm, "build_client", Mock(return_value=Mock(**{"available.return_value": True})))
+    monkeypatch.setattr(llm, "browser_quota", Mock(return_value=quota))
+    monkeypatch.setattr(browser, "create_driver", Mock(return_value=SimpleNamespace(window_handles=["main"], quit=Mock())))
+    monkeypatch.setattr(auth, "ensure_logged_in", Mock(return_value=LoginResult(ok=True)))
+    monkeypatch.setattr(sources, "collect_candidates", Mock(return_value=jobs))
+    monkeypatch.setattr(ranking, "rank", Mock(return_value=ranked))
+    monkeypatch.setattr(apply, "apply_to_job", simulate_apply)
+    monkeypatch.setattr(report, "update_quietly", refresh)
+
+    assert daily_boards.main(["naukri", "--target", "1", "--ignore-window"]) == expected_exit
+    simulate_apply.assert_not_called()
+    if not quota:
+        refresh.assert_called_once()
+
+
+def test_daily_naukri_persists_partial_attempts_and_reports_expired_login(
+    saved_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_settings.target_applications = 2
+    saved_settings.apply_delay_min_s = saved_settings.apply_delay_max_s = 0
+    monkeypatch.chdir(Path(saved_settings.data_dir))
+    monkeypatch.setattr(config, "load_settings", lambda env, overrides=None: replace(saved_settings, **(overrides or {})))
+    monkeypatch.setattr(daily_boards, "configure_logging", Mock())
+    jobs = [JobPosting(key, f"https://example.test/{key}", title=key, company=key)
+            for key in ("submitted", "signed-out", "untouched")]
+    driver = SimpleNamespace(window_handles=["main"], quit=Mock())
+    monkeypatch.setattr(llm, "build_client", Mock(return_value=Mock(**{"available.return_value": True})))
+    monkeypatch.setattr(browser, "create_driver", Mock(return_value=driver))
+    monkeypatch.setattr(auth, "ensure_logged_in", Mock(return_value=LoginResult(ok=True)))
+    monkeypatch.setattr(sources, "collect_candidates", Mock(return_value=jobs))
+    monkeypatch.setattr(ranking, "rank", Mock(return_value=[ScoredJob(job, 90., llm_score=90.) for job in jobs]))
+    visited = []
+
+    def attempt(driver, job, profile, engine, settings):
+        assert settings.native_board_only and engine.settings.native_board_only
+        visited.append(job.job_id)
+        if job.job_id == "submitted":
+            return ApplyResult(job.job_id, job.url, ApplyStatus.APPLIED, quota_consumed=True)
+        return ApplyResult(job.job_id, job.url, ApplyStatus.SESSION_EXPIRED)
+
+    monkeypatch.setattr(apply, "apply_to_job", attempt)
+
+    exit_code = daily_boards.main(["naukri", "--target", "2", "--ignore-window"])
+
+    assert visited == ["submitted", "signed-out"]
+    driver.quit.assert_called_once()
+    report.update_quietly.assert_called_once()
+    with ledger.open_ledger(saved_settings) as db:
+        record, = db.runs_between("0000", "9999")
+        assert db.attempt_count("submitted") == db.attempt_count("signed-out") == 1
+        assert db.attempt_count("untouched") == 0
+    assert record["finished_at"]
+    assert record["summary"]["login_required"] and record["summary"]["applied"] == 1
+    assert exit_code == cli.EXIT_LOGIN

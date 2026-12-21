@@ -22,13 +22,14 @@ Exit codes: 0 ok, 1 configuration problem, 2 login needs a human, 3 run failed.
 import argparse
 import logging
 import random
+import sqlite3
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from common.models import (
@@ -592,14 +593,16 @@ def _log_summary(summary: RunSummary, settings: Settings) -> None:
     logger.info("=" * 70)
 
 
-def _still_unanswered(ledger: Any, settings: Settings) -> Set[str]:
+def _still_unanswered(ledger: Any, settings: Settings, profile: Optional[Profile] = None) -> Set[str]:
     from common import answers as answers_module
+    from common.experience import verified_years
 
     stopped = ledger.stopped_at_question(QUESTION_HOLD_DAYS * 24)
     if not stopped:
         return set()
     book = answers_module.AnswerBook(answers_module.answers_file_path(settings))
-    return {job_id for job_id, question in stopped.items() if book.answer_for(question) is None}
+    return {job_id for job_id, question in stopped.items() if book.answer_for(question) is None
+            and (profile is None or verified_years(question, profile.skill_years) is None)}
 
 
 def _quota_frees_text(ledger: Any, settings: Settings, slots: int = 1) -> str:
@@ -659,11 +662,19 @@ def run(
     from common import resume as resume_module
     from . import sources
     from .locations import matches_preferred_location
+    from common import discovery, native_pass
+    from common.candidate_history import CandidateHistory, NativeBudgetUnavailable, budget_open, record_collection
 
-    summary = RunSummary()
+    pass_info = native_pass.current()
+    native_only = native_only or pass_info is not None
+    if native_only:
+        settings = replace(settings, native_board_only=pass_info is not None, external_apply=False, browser_agent=False)
+    summary = RunSummary(board="naukri" if pass_info is not None else "")
+    budget_failed = False
     external_module.browser_agent.reset()
     ledger = ledger_module.open_ledger(settings)
     run_id = ledger.start_run()
+    publish = _progress_publisher(ledger, run_id, summary, settings)
     driver = None
     profile_resume_changed = False
     resume_tab = None  # type: Optional[_ResumeTab]
@@ -707,6 +718,7 @@ def run(
 
         login_result = auth.ensure_logged_in(driver, settings)
         if not login_result.ok:
+            summary.login_required = True
             if login_result.needs_manual:
                 raise _NeedsHuman(login_result.reason)
             raise _LoginUnavailable(login_result.reason)
@@ -740,6 +752,8 @@ def run(
                 return summary
 
         keywords = derive_keywords(profile, settings)
+        if pass_info is not None:
+            keywords = discovery.search_order(keywords, "naukri", pass_info.day, pass_info.top_up)
         logger.info("Searching with keywords: %s", ", ".join(keywords) or "(none)")
 
         search_location = "" if settings.any_location else settings.location
@@ -748,7 +762,8 @@ def run(
         candidates = sources.collect_candidates(
             driver, settings, keywords, search_location
         )  # type: List[JobPosting]
-        summary.collected = len(candidates)
+        fresh = record_collection(ledger, candidates, summary)
+        publish("collected")
         logger.info("Collected %d unique candidate postings.", summary.collected)
         if not candidates:
             logger.warning(
@@ -758,24 +773,11 @@ def run(
             summary.quota_after = ledger.quota_used()
             return summary
 
-        for job in candidates:
-            ledger.record_seen(job)
-
         candidates, summary.own_company = guardrails.drop_own_company(candidates, profile, source="Naukri")
         # Age is a hard gate, so applying it before ranking rather than after
         # keeps the LLM budget on jobs that can actually be applied to.
         candidates, dropped_stale = ranking.drop_stale_candidates(candidates, settings, source="Naukri")
         summary.too_old = dropped_stale
-        if not candidates:
-            logger.warning(
-                "Every one of the %d collected postings is older than %d days. "
-                "Nothing was applied to.",
-                summary.collected,
-                settings.max_days_old,
-            )
-            summary.quota_after = ledger.quota_used()
-            return summary
-
         if not settings.any_location:
             before_location = len(candidates)
             candidates = [job for job in candidates
@@ -783,20 +785,15 @@ def run(
             summary.outside_preferred_locations = before_location - len(candidates)
             logger.info("Naukri: dropped %d postings without a preferred work location; %d remain before ranking.",
                         summary.outside_preferred_locations, len(candidates))
-            if not candidates:
-                logger.warning("No eligible work location. Review the profile's preferred_locations before retrying.")
-                summary.quota_after = ledger.quota_used()
-                return summary
-
-        ranked = ranking.rank(profile, candidates, client, settings, source="Naukri")
-        summary.ranked = len(ranked)
-        summary.not_ranked = len(candidates) - len(ranked)
-        for scored in ranked:
-            ledger.record_seen(scored.job, scored.score, scored.gaps)
-            if ledger.has_applied(scored.job.job_id):
-                summary.already_applied += 1
-            elif scored.score < settings.min_score:
-                summary.below_score += 1
+        facts = answers_module.facts_fingerprint(profile, settings)
+        history = CandidateHistory(ledger, facts, settings.max_per_company, summary,
+                                   lambda: _still_unanswered(ledger, settings, profile))
+        candidates = history.actionable(candidates)
+        if pass_info is not None:
+            candidates.sort(key=lambda job: job.job_id not in fresh)
+        publish("filtered")
+        ranked = ranking.rank(profile, candidates, client, settings, source="Naukri") if candidates else []
+        ranked = history.record_ranked(candidates, ranked, settings.min_score)
 
         rated = sum(1 for scored in ranked if scored.llm_score is not None)
         coverage = (rated / len(ranked)) if ranked else 0.0
@@ -806,12 +803,15 @@ def run(
             len(ranked),
             coverage * 100,
         )
-        if native_only and not settings.dry_run and not rated:
+        if ranked and native_only and not settings.dry_run and not rated:
             logger.error("No model-ranked jobs. No native applications will be sent.")
+            summary.ranking_coverage_blocked = True
+            publish("selected")
             summary.quota_after = ledger.quota_used()
             return summary
         if (
-            not settings.dry_run
+            ranked
+            and not settings.dry_run
             and settings.min_llm_rank_coverage > 0
             and coverage < settings.min_llm_rank_coverage
         ):
@@ -828,37 +828,18 @@ def run(
                 coverage * 100,
                 settings.min_llm_rank_coverage * 100,
             )
+            summary.ranking_coverage_blocked = True
+            publish("selected")
             summary.quota_after = ledger.quota_used()
             return summary
 
         selected = ranking.select_for_application(
             ranked, settings, ledger.has_applied, source="Naukri"
         )
-        facts = answers_module.facts_fingerprint(profile, settings)
-        waiting = ledger.waiting_on_you(facts) | _still_unanswered(ledger, settings)
-        held = [scored for scored in selected if scored.job.job_id in waiting]
-        summary.held_back = len(held)
-        if held:
-            selected = [scored for scored in selected if scored.job.job_id not in waiting]
-            logger.info(
-                "Held back %d job(s) that stopped at a question you have not answered "
-                "since; fill it in %s or %s and they are tried again.",
-                len(held),
-                answers_module.answers_file_path(settings),
-                settings.profile_path,
-            )
-        unconfirmed = ledger.sent_unconfirmed()
-        sent_before = [scored for scored in selected if scored.job.job_id in unconfirmed]
-        if sent_before:
-            selected = [scored for scored in selected if scored.job.job_id not in unconfirmed]
-            summary.held_back += len(sent_before)
-            logger.info(
-                "Held back %d job(s) that may already have been submitted (%s); "
-                "check them by hand so nothing is sent twice.",
-                len(sent_before),
-                ", ".join(scored.job.company or scored.job.title for scored in sent_before),
-            )
+        if pass_info is not None:
+            selected.sort(key=lambda scored: (-scored.score, scored.job.job_id not in fresh))
         summary.eligible = len(selected)
+        publish("selected")
         if not selected:
             logger.warning(
                 "Nothing cleared the bar (min score %.0f, max age %d days). "
@@ -905,7 +886,7 @@ def run(
 
         restarts = 0
         for scored in selected:
-            if llm.browser_quota():
+            if llm.browser_quota() or not budget_open(pass_info, settings.dry_run):
                 break
             if not total_left():
                 logger.info("Reached this run's application limit (%d Naukri, %d company sites).",
@@ -937,6 +918,7 @@ def run(
             # scoring well. Left uncapped they take a large share of the day.
             company_key = _company_key(scored.job.company)
             if _company_at_cap(company_key, per_company, settings.max_per_company):
+                summary.capped += 1
                 logger.info(
                     "Skipping %s @ %s: %d applications already open at this company (cap %d)",
                     scored.job.title,
@@ -986,6 +968,10 @@ def run(
                         driver, settings, client, scored.job, resume_module, resume_tab
                     )
                     profile_resume_changed = profile_resume_changed or tailored_pdf is not None
+                if not history.actionable([scored.job]):
+                    continue
+                if not budget_open(pass_info, settings.dry_run):
+                    break
                 result = apply_module.apply_to_job(
                     driver, scored.job, profile, answer_engine, settings
                 )
@@ -1016,6 +1002,7 @@ def run(
                         "are left for another day.", scored.job.company, site_failures[company_key])
             if result.status == ApplyStatus.OWN_COMPANY:
                 _tally(summary, result)
+                publish("applying")
                 logger.warning("      -> %s (%s)", result.status, result.detail)
                 continue
             ledger.record_attempt(
@@ -1025,6 +1012,9 @@ def run(
             if not native_only:
                 cold_email.record_contacts(settings, scored.job, scored.job.description or "", "Naukri posting")
             _tally(summary, result)
+            if result.status == ApplyStatus.SESSION_EXPIRED:
+                summary.login_required = True
+            publish("applying")
             logger.info("      -> %s (%s)", result.status, result.detail or "-")
             sent = result.status in (ApplyStatus.APPLIED, ApplyStatus.APPLIED_EXTERNAL)
             if sent and company_key:
@@ -1089,6 +1079,9 @@ def run(
         summary.quota_after = ledger.quota_used()
         return summary
 
+    except NativeBudgetUnavailable:
+        budget_failed = True
+        raise
     finally:
         if driver is not None and profile_resume_changed:
             # Also on a crash mid-loop: one employer's tailored resume must not
@@ -1107,7 +1100,10 @@ def run(
             except Exception as exc:  # driver teardown must never mask a real error
                 logger.debug("Ignoring driver teardown error: %s", exc)
         try:
-            ledger.finish_run(run_id, _summary_record(summary, settings))
+            record = _summary_record(summary, settings)
+            if budget_failed:
+                record["failed_stage"] = "native_budget"
+            ledger.finish_run(run_id, record)
         finally:
             ledger.close()
 
@@ -1203,6 +1199,13 @@ def _base_pdf(settings: Settings, resume_module: Any) -> Optional[Path]:
 def _summary_record(summary: RunSummary, settings: Settings) -> Dict[str, Any]:
     """What the runs table keeps for the daily report."""
     return {
+        **({"board": summary.board} if summary.board else {}),
+        "phase": summary.phase,
+        "native_board_only": settings.native_board_only,
+        "fresh": summary.fresh,
+        "capped": summary.capped,
+        "ranking_coverage_blocked": summary.ranking_coverage_blocked,
+        "login_required": summary.login_required,
         "dry_run": settings.dry_run,
         "collected": summary.collected,
         "ranked": summary.ranked,
@@ -1227,6 +1230,22 @@ def _summary_record(summary: RunSummary, settings: Settings) -> Dict[str, Any]:
         "quota_before": summary.quota_before,
         "quota_after": summary.quota_after,
     }
+
+
+def _progress_publisher(ledger: Any, run_id: int, summary: RunSummary, settings: Settings) -> Callable[[str], None]:
+    from common import native_pass
+
+    daily = native_pass.current() is not None
+
+    def publish(phase: str) -> None:
+        summary.phase = phase
+        if daily:
+            try:
+                ledger.progress_run(run_id, _summary_record(summary, settings))
+            except sqlite3.Error:
+                logger.warning("Could not publish intermediate progress for run %d", run_id)
+
+    return publish
 
 
 def _restore_base_resume(
@@ -1314,14 +1333,15 @@ def main(argv: Optional[List[str]] = None, *, native_only: bool = False) -> int:
         if closed:
             logger.info("Not applying now: %s. Pass --ignore-window to run anyway.", closed)
             return EXIT_OK
-    from common import assist
+    from common import assist, native_pass
 
-    native_only = native_only or args.planned_headline_first
+    daily = native_pass.current() is not None
+    native_only = native_only or args.planned_headline_first or daily
     if native_only:
         if settings.target_applications == 0:
             logger.info("Application limit is zero; skipping native applications.")
             return EXIT_OK
-        settings = replace(settings, external_apply=False, browser_agent=False)
+        settings = replace(settings, native_board_only=daily, external_apply=False, browser_agent=False)
     if not args.planned_headline_first:
         keep_log(settings, "naukri")
         if not native_only:
@@ -1411,13 +1431,19 @@ def main(argv: Optional[List[str]] = None, *, native_only: bool = False) -> int:
     summary.finished_at = datetime.now().isoformat(timespec="seconds")
     _log_summary(summary, settings)
     from common.llm import browser_quota
+    from common import report
+
+    if daily and summary.login_required:
+        report.update_quietly(settings)
+        return EXIT_LOGIN
     if browser_quota():
         return EXIT_QUOTA
     if not native_only:
         assist.run_pass(settings, write=not settings.dry_run)
-    from common import report
 
     report.update_quietly(settings)
+    if native_only and not args.planned_headline_first and summary.ranking_coverage_blocked:
+        return EXIT_FAILED
     return EXIT_OK
 
 
