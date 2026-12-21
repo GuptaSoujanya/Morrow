@@ -84,7 +84,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | **Google Chrome** | all bots (ChromeDriver is fetched by `webdriver-manager`; Edge also works) |
 | **Node 22.19+** | the dashboard (`npm start`) and the browser agent (`npx @playwright/mcp`) |
 | **`codex` CLI** on `PATH` and signed in | Daily Flow research and text tasks. Run `codex login` as the same user and in the same environment as the pipeline or dashboard. |
-| **`claude` CLI** signed in | Default text backend for standalone commands; also used by the standalone profile agent, browser agent and LinkedIn writer. For standalone text tasks, `kiro-cli` or an [OpenAI-compatible model](FREE_MODEL.md) are alternatives. |
+| **`claude` CLI** signed in | Default text backend for standalone commands; also used by the standalone profile agent, browser agent and LinkedIn writer. For text-only alternatives, including OpenCode Go, see [LLM backend](#llm-backend). |
 | **GitHub CLI (`gh`)** signed in | `scripts/setup_user.sh` creates your private data repo |
 | **tectonic** (`brew install tectonic`) | compiling the LaTeX resume (`pdflatex` or `xelatex` also work) |
 | **Docker Desktop** | optional: one container per site, and the accounts mode API |
@@ -105,11 +105,11 @@ bash setup.sh
 On Windows there is no installer yet: follow [On Windows](README.md#on-windows) in the README.
 
 `setup.sh` installs the system tools Morrow needs (Python 3.11+, Node.js, Poppler, Chrome), creates
-`venv/`, installs the locked Python and dashboard packages, signs you in to Claude Code or Kiro CLI,
+`venv/`, installs the locked Python and dashboard packages, configures your chosen standalone provider,
 installs the `morrow` command, starts the dashboard and opens **http://127.0.0.1:8100/#/onboarding**.
 The guided setup there asks for your resume first, reads your details and job preferences out of it
-for you to confirm, and prepares `user/inputs/answers.txt` with the AI CLI. Everything it saves stays
-under `user/` on your computer. Flags: `--provider claude|kiro`, `--skip-login`, `--no-start`,
+for you to confirm, and prepares `user/inputs/answers.txt` with that provider. The files stay under
+`user/` on your computer. Flags: `--provider claude|kiro|codex|openai|opencode-go`, `--skip-login`, `--no-start`,
 `--no-open`, `--check`. Morrow is released under the [MIT license](LICENSE); see
 [CONTRIBUTING.md](CONTRIBUTING.md) to help.
 
@@ -189,7 +189,7 @@ manually started server with Ctrl+C in its terminal; the launcher manages only i
 | **Action inbox** (`#/todo`) | Every question the bots could not answer and every blank fact in your profile, answered in place |
 | **Applications** (`#/records`) | The ledger: search, discovered jobs vs attempts, filter by board, outcome and date, sort by score |
 | **Outreach** (`#/reach-out`) | The [outreach round](#outreach-email-and-linkedin), refreshed every 8 s: emails and LinkedIn requests today against their limits, the Gmail and LinkedIn sign-ins, **Plan today**, **Preview LinkedIn** and **Run now**, everyone contacted with where they stand and the message they were sent, and every company email with a Gmail link |
-| **Learning** (`#/learning`) | Today's checklist, DSA practice (22 topics, code editor with run and submit), the 72-problem DSA sheet, AI practice papers and weekly exams (needs `claude` or `kiro`), resume topics, the full course with chapter completion, saved research library, progress with heatmap, streaks, XP and badges |
+| **Learning** (`#/learning`) | Today's checklist, DSA practice (22 topics, code editor with run and submit), the 72-problem DSA sheet, AI practice papers and weekly exams (using a configured AI CLI or OpenCode Go), resume topics, the full course with chapter completion, saved research library, progress with heatmap, streaks, XP and badges |
 | **Data hub** (`#/data`) | Every file the bots wrote, searchable, with inline PDF preview and download |
 | **Insights** (`#/analytics`) | Funnel, outcomes, score and platform comparisons, CSV export |
 | **Reports** (`#/reports`) | Any day's report, generated or refreshed on demand |
@@ -287,7 +287,7 @@ python3 -m naukri_bot [options]
 | `--location LOCATION` | override the search location |
 | `--headless` | no window (login is more likely to be challenged) |
 | `--answer-mode auto\|propose\|ask` | auto: submit grounded answers; propose: log what it would answer, then skip; ask: pause for a human |
-| `--llm-backend claude-cli\|codex-cli\|kiro-cli\|anthropic\|none` | which LLM scores jobs and answers questions |
+| `--llm-backend NAME` | override the configured backend for scoring and screening answers on this run; see [LLM backend](#llm-backend) for standalone setup |
 | `--early-access` | share interest on Naukri's Early Access roles before applying (saved recruiter searches; costs no apply quota) |
 | `--early-access-limit N` | Early Access roles per run (default 20) |
 | `--early-access-only` | share Early Access interest and stop; no search, no applications |
@@ -532,6 +532,58 @@ the saved PDF does not need to be uploaded again. Saving job preferences with Co
 optional. Use a current Codex CLI (tested with 0.172.0); the adapter uses `codex exec` in an
 ephemeral, read-only session. This standalone backend setting doesn't select the installer,
 browser/profile agents or Daily Flow provider.
+
+#### OpenCode Go subscription
+
+Go can read your resume during standalone onboarding, rank jobs, answer screening questions from
+your facts, tailor resumes and write text drafts. Go doesn't search the web or click pages. The
+browser agent still requires Claude Code, and Daily Flow still uses only Codex for research and text.
+
+**Before sending text:** Your files stay local, but Go receives the resume excerpts, candidate facts
+and job details Morrow sends, even during a dry run. The provider's privacy and retention terms apply
+to that text. [OpenCode designs and monitors Go for typical coding-agent traffic](https://opencode.ai/docs/console/go/).
+Morrow identifies itself and isn't an OpenCode-validated client; don't assume general-purpose or bulk runs are supported.
+
+**Check billing:** OpenCode's **Use balance** setting can charge your workspace balance beyond the Go
+allowance. It's on by default for Go Teams. Turn it off in OpenCode Console if you want requests to
+stop at the allowance. Morrow doesn't change this setting.
+
+**Get a key:** In [OpenCode Console](https://opencode.ai/console), go to **Account → Personal API keys
+→ Add API key** and select the workspace with your Go subscription. **Models** permission alone is
+sufficient. This is a [personal API key](https://opencode.ai/docs/console/harnesses/#get-an-api-key)
+for that workspace, not a separate kind of Go key.
+
+From the repo root on macOS or Linux, select Go with the installer:
+
+```bash
+bash setup.sh --provider opencode-go
+```
+
+Alternatively, on any platform, edit these settings in your private `.env`:
+
+```dotenv
+LLM_BACKEND=opencode-go
+OPENCODE_GO_API_KEY=
+OPENCODE_GO_MODEL=
+```
+
+Enter the workspace key at the installer's masked prompt, in the write-only `OPENCODE_GO_API_KEY`
+field under **Preferences → AI & tools**, or directly in your private `.env`. No Go CLI installation
+or login is needed. Go doesn't use a Codex, Claude or Kiro login, `LLM_API_KEY`, `LLM_MODEL` or `LLM_BASE_URL`.
+
+Leave `OPENCODE_GO_MODEL` blank for `kimi-k3`, or choose a model available to your workspace from the
+[Go catalog](https://opencode.ai/inference/go/v1/models). Use the bare model ID; Morrow also accepts
+`opencode-go/<id>` and strips the prefix. Morrow sends text only to Go's HTTPS Chat Completions
+endpoint (`https://opencode.ai/inference/go/openai/v1/chat/completions`). It doesn't fall back to
+Zen (pay-as-you-go) or another model.
+
+Saving the key sends no hosted request and doesn't sign you in or verify access. To check that the model answers before using
+your resume, run the command for your platform from the repo root. It sends synthetic text and uses
+your Go subscription.
+
+| macOS or Linux | Windows (PowerShell) |
+|---|---|
+| `venv/bin/python -m common.model_check` | `.\venv\Scripts\python.exe -m common.model_check` |
 
 ### Applying on Naukri
 
@@ -1305,15 +1357,15 @@ If the sandbox is missing the runner refuses rather than run your code openly.
 
 ### AI practice papers and weekly exams
 
-**Learning > Practice & exams** (`#/learning/practice`) generates question papers with the `claude` or
-`kiro` CLI from what you have actually studied. Three kinds: **DSA practice** (from the daily topics),
+**Learning > Practice & exams** (`#/learning/practice`) uses a configured AI CLI or OpenCode Go to
+generate question papers from saved study material. Three kinds: **DSA practice** (from the daily topics),
 **Daily learning** (from the study days) and **Research review** (from the briefings' paper lists). Two
 modes: **Daily practice** with 3 questions and a **Weekly exam** with 5, which tests only the sources
 completed in its review window. Each paper shows **Why this paper** (the sources, reviewed or still to
 review), lets you save an answer per question, offers hints, and after submission shows a reference
 answer with review criteria; coding questions open the inline editor. Written answers are not graded
 automatically. **Prepare daily practice automatically** makes a paper appear each day. Papers and
-answers live in `user/memory/practice.json`. Without an AI CLI the page says **Set up AI connection**.
+answers live in `user/memory/practice.json`. Without a configured provider the page says **Set up AI connection**.
 
 ### Progress, streaks, XP and badges
 
@@ -1529,6 +1581,7 @@ values in `.env.example`; where the code's own default differs it is noted.
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | failure alerts and LinkedIn drafts |
 | `ANTHROPIC_API_KEY` | only with `LLM_BACKEND=anthropic`; also accepted by the Docker image's claude CLI |
 | `LLM_API_KEY` | only with `LLM_BACKEND=openai`, for a hosted provider; empty for Ollama or LM Studio |
+| `OPENCODE_GO_API_KEY` | personal API key for the workspace with Go; required only for `opencode-go` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | the claude CLI inside Docker (`claude setup-token`) |
 
 **Naukri search, ranking, quota**
@@ -1580,8 +1633,9 @@ alias for `all`. This example changes no defaults and requires no live run or la
 
 | Key | Default | Meaning |
 |---|---|---|
-| `LLM_BACKEND` | claude-cli | Standalone text backend: `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `openai`, `none`. Daily Flow uses Codex. |
-| `LLM_MODEL` | empty | the backend's default model; required for `openai` |
+| `LLM_BACKEND` | claude-cli | Standalone text backend: `claude-cli`, `codex-cli`, `kiro-cli`, `anthropic`, `openai`, `opencode-go`, `none`. Daily Flow uses Codex. |
+| `LLM_MODEL` | empty | the backend's default model; required for `openai`, ignored by `opencode-go` |
+| `OPENCODE_GO_MODEL` | empty | Go workspace model ID; leave blank for `kimi-k3` |
 | `LLM_BASE_URL` | empty | `openai` only: the server up to `/v1`, e.g. `http://localhost:11434/v1`; empty is OpenAI |
 | `LLM_TIMEOUT_S` | 90 | per call |
 | `ANSWER_MODE` | auto | `auto`, `propose`, `ask` |

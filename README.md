@@ -67,6 +67,7 @@ Open the onboarding address above. Use `venv\Scripts\python` for the dry run. Na
 | <img src=".github/assets/claude.svg" width="20" alt=""> **Claude Code** | Default for text and web research. Required for the browser agent that finishes stuck forms and reviews profiles. |
 | <img src=".github/assets/kiro.svg" width="20" alt=""> **Kiro CLI** | Text, study notes and web research. No browser-agent support. |
 | <img src=".github/assets/codex.svg" width="20" alt=""> **Codex CLI** | Read resumes, rank jobs and draft screening answers. |
+| **[OpenCode Go subscription](GUIDE.md#opencode-go-subscription)** | Use a personal API key from your Go workspace to tailor resumes and rank jobs. Hosted text only; no CLI login, web research or browser agent. |
 | <img src=".github/assets/endpoint.svg" width="20" alt=""> **OpenAI-compatible endpoints** | Rank jobs, draft answers and tailor resumes with Ollama, LM Studio or a host such as Groq. No browser agent or web research. |
 
 *The server icon denotes API compatibility, not a particular provider.*
