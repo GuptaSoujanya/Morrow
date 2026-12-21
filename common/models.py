@@ -638,6 +638,9 @@ class RunSummary:
     finished_at: str = ""
     login_required: bool = False
     ranking_coverage_blocked: bool = False
+    fresh: int = 0
+    board: str = ""
+    phase: str = "started"
 
 
 __all__ = [

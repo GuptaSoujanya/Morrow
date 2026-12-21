@@ -736,6 +736,14 @@ class Ledger:
             logger.exception("failed to start run")
             raise
 
+    def progress_run(self, run_id: int, summary_dict: Dict[str, Any]) -> None:
+        """Publish a replacement snapshot; only finish_run writes the final counters."""
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE runs SET summary_json = ? WHERE id = ? AND finished_at IS NULL",
+                (json.dumps(summary_dict, sort_keys=True), run_id),
+            )
+
     def finish_run(self, run_id: int, summary: Dict[str, Any]) -> None:
         try:
             with self._lock, self._connection:
