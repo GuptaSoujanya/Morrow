@@ -14,13 +14,22 @@ from web.state import Command
     ("continue", "--only", "learn"),
     ("continue", "--only", "research:resume"),
     ("continue", "--only", "brief"),
-    ("continue", "--only", "profile:linkedin"),
+    ("continue", "--only", "tracker"),
 ])
 def test_nonbrowser_pipeline_commands_never_prepare_profiles(tmp_path, monkeypatch, args):
     monkeypatch.setattr(browser_lanes, "prepare_all", lambda *args: pytest.fail("Unexpected profile preparation"))
     command = Command("Pipeline", (sys.executable, "-m", "pipeline", *args))
     run_isolation.prepare(tmp_path, command, "pipeline", "example", {}, resources_for(command, "pipeline"))
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("selection", [(), ("--skip", "outreach"), ("--only", "profile")])
+def test_daily_profiles_leave_linkedin_browser_to_outreach(selection: tuple[str, ...]) -> None:
+    command = Command("Pipeline", (sys.executable, "-m", "pipeline", "continue", *selection))
+    locks = resources_for(command, "pipeline")
+    assert {"stage:profile:naukri", "stage:profile:hirist", "browser:main", "browser:lane:hirist"} <= locks
+    assert "stage:profile:linkedin" not in locks
+    assert ("browser:linkedin" in locks) == (not selection)
 
 
 @pytest.mark.parametrize("selection", [(), ("--only", "apply"), ("--only", "apply:startups")])

@@ -23,7 +23,7 @@ from .answer_notifications import PREFIX as ANSWER_EVENT_PREFIX, MAX_EVENT_BYTES
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 READ_GRACE_S = 1.0
 BOARDS = ("naukri", "hirist", "instahyre", "cutshort", "wellfound")
-STAGES = ("learn", "research:resume", "research:companies", "outreach", "diagnose", "autofix", "read:replies", "leads:mail", "profile:linkedin",
+STAGES = ("learn", "research:resume", "research:companies", "outreach", "diagnose", "autofix", "read:replies", "leads:mail",
           "apply:startups", "apply:careers", "tracker", *(f"{group}:{board}" for group in ("inbox", "profile", "apply") for board in BOARDS),
           *(f"brief:{name}" for name in ("goal", "system-design", "papers", "tech-news", "companies", "repositories")))
 STUDY_STAGES = frozenset(('learn', 'brief:papers', 'brief:tech-news', 'brief:repositories'))
@@ -85,12 +85,10 @@ def resources_for(command: Command, action: str) -> frozenset[str]:
     resources = {"pipeline:writer", *(f"stage:{stage}" for stage in selected)}
     if "--fresh" in args:
         resources.add("pipeline:reset")
-    if any(stage.startswith(BOARD_STAGE_GROUPS) and stage != "profile:linkedin" for stage in selected):
+    if any(stage.startswith(BOARD_STAGE_GROUPS) for stage in selected):
         resources.add("browser:main")
         resources.update(f"browser:lane:{stage.split(':', 1)[1]}" for stage in selected
                          if stage.startswith(BOARD_STAGE_GROUPS) and stage.split(':', 1)[1] in BOARD_LANES)
-    if "profile:linkedin" in selected:
-        resources.add("browser:linkedin")
     if "read:replies" in selected:
         # Employer replies can save Gmail drafts using the startup bot's browser.
         resources.update(("email:drafts", "browser:lane:startups"))

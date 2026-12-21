@@ -59,7 +59,7 @@ def test_manual_stage_cannot_start_after_feed_but_independent_profile_can(monkey
     for stage in ('learn', 'brief:papers', 'brief:tech-news', 'brief:repositories'):
         with pytest.raises(RuntimeError, match='still running'):
             runner.start(command('continue', '--only', stage), 'pipeline')
-    runner.start(command('continue', '--only', 'profile:linkedin'), 'pipeline')
+    runner.start(command('continue', '--only', 'profile:naukri'), 'pipeline')
     assert len(runner.runs) == 2
 
 
