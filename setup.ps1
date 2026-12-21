@@ -11,7 +11,7 @@
 
     On macOS or Linux run:  bash setup.sh
 .PARAMETER Provider
-    Choose the AI assistant: claude or kiro.
+    Choose the AI assistant: claude, kiro or opencode-go.
 .PARAMETER SkipLogin
     Keep your existing AI login; do not open a sign-in flow.
 .PARAMETER NoStart
@@ -25,7 +25,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('claude', 'kiro', '')]
+    [ValidateSet('claude', 'kiro', 'opencode-go', '')]
     [string]$Provider = '',
     [switch]$SkipLogin,
     [switch]$NoStart,
@@ -53,7 +53,10 @@ the local dashboard and bot API at http://127.0.0.1:8100.
 Supported: Windows 10/11 (x64 and ARM64).  Your saved profile and answers
 are kept on reruns.  On macOS or Linux, run bash setup.sh instead.
 
--Provider claude|kiro  Choose the AI assistant to install/configure.
+-Provider claude|kiro|opencode-go  Choose the AI assistant to configure.
+                       OpenCode Go uses a direct subscription API for text (no CLI).
+                       At https://opencode.ai/console select the subscribed workspace, then open
+                       Account > Personal API keys for OPENCODE_GO_API_KEY.
 -SkipLogin             Keep your existing AI login; do not open a sign-in flow.
 -NoStart               Install only. Later: morrow start
 -NoOpen                Print the dashboard link without opening a browser.
@@ -107,8 +110,13 @@ function Refresh-Path {
 
 # --- Argument validation --------------------------------------------------
 if ($Help) { Show-Usage; exit 0 }
-if ($Provider -ne '' -and $Provider -notin @('claude', 'kiro')) {
-    Write-Error 'Choose -Provider claude or -Provider kiro.'; exit 2
+function Get-SavedProvider {
+    if ((Test-Path '.env') -and (Test-Path 'venv\Scripts\python.exe')) {
+        & venv\Scripts\python.exe -c @'
+from dotenv import dotenv_values
+print({'claude-cli':'claude','kiro-cli':'kiro','opencode-go':'opencode-go'}.get(dotenv_values('.env').get('LLM_BACKEND'), ''))
+'@
+    }
 }
 
 # --- Architecture ---------------------------------------------------------
@@ -129,7 +137,14 @@ if ($Check) {
     else { Write-Host 'Missing: Python 3.11+'; $failed = 1 }
     if (Test-NodeOk) { Write-Host 'Ready: Node.js 22.19+' }
     else { Write-Host 'Missing: Node.js 22.19+'; $failed = 1 }
-    if ((Test-Command 'claude') -or (Test-Command 'kiro-cli')) {
+    if (-not $Provider) { $Provider = [string](Get-SavedProvider) }
+    if ($Provider -eq 'opencode-go') {
+        if (Test-Path 'venv\Scripts\python.exe') { $pyBin = 'venv\Scripts\python.exe' }
+        if ($pyBin) {
+            & $pyBin scripts\setup_defaults.py opencode-go --check
+            if ($LASTEXITCODE -ne 0) { $failed = 1 }
+        }
+    } elseif ((Test-Command 'claude') -or (Test-Command 'kiro-cli')) {
         Write-Host 'Ready: AI assistant installed (sign-in checked when preparing answers)'
     } else {
         Write-Host 'Missing: Claude or Kiro CLI'; $failed = 1
@@ -253,19 +268,13 @@ if ($LASTEXITCODE -ne 0) {
 # ==========================================================================
 Write-Host '3/5 · Connecting your AI assistant'
 
-if ($Provider -eq '' -and (Test-Path '.env')) {
-    $detectedProvider = & venv\Scripts\python.exe -c @'
-from dotenv import dotenv_values
-print({"claude-cli":"claude","kiro-cli":"kiro"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))
-'@
-    if ($detectedProvider) { $Provider = $detectedProvider.Trim() }
-}
+if (-not $Provider) { $Provider = [string](Get-SavedProvider) }
 
 if ($Provider -eq '') {
     if (Test-Command 'claude')       { $Provider = 'claude' }
     elseif (Test-Command 'kiro-cli') { $Provider = 'kiro' }
     else {
-        $choice = Read-Host 'Choose your AI assistant [claude/kiro, default claude]'
+        $choice = Read-Host 'Choose your AI assistant [claude/kiro/opencode-go, default claude]'
         $Provider = if ($choice.Trim() -eq '') { 'claude' } else { $choice.Trim() }
     }
 }
@@ -273,10 +282,11 @@ if ($Provider -eq '') {
 switch ($Provider) {
     'claude' { $binary = 'claude'   }
     'kiro'   { $binary = 'kiro-cli' }
-    default  { Write-Error 'Choose claude or kiro and run setup.ps1 again.'; exit 2 }
+    'opencode-go' { $binary = $null; $Provider = 'opencode-go' }
+    default  { Write-Error 'Choose claude, kiro or opencode-go and run setup.ps1 again.'; exit 2 }
 }
 
-if (-not (Test-Command $binary)) {
+if ($binary -and -not (Test-Command $binary)) {
     switch ($Provider) {
         'claude' {
             # Windows PowerShell installer — https://code.claude.com/docs/en/setup
@@ -303,7 +313,7 @@ run it, then execute:  setup.ps1 -Provider kiro
     }
 }
 
-if (-not $SkipLogin) {
+if ($binary -and -not $SkipLogin) {
     if ($Provider -eq 'claude') {
         & claude auth status 2>$null
         if ($LASTEXITCODE -ne 0) { & claude auth login }
@@ -313,7 +323,11 @@ if (-not $SkipLogin) {
     }
 }
 
-& venv\Scripts\python.exe scripts\setup_defaults.py $Provider
+if ($Provider -eq 'opencode-go' -and $SkipLogin) {
+    & venv\Scripts\python.exe scripts\setup_defaults.py $Provider --no-prompt
+} else {
+    & venv\Scripts\python.exe scripts\setup_defaults.py $Provider
+}
 if ($LASTEXITCODE -ne 0) { throw 'setup_defaults.py failed.' }
 
 # Install morrow.cmd in %USERPROFILE%\.local\bin via the launcher's install command.

@@ -8,7 +8,7 @@ export PATH="$MORROW_ROOT/.runtime/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/
 provider=""; login=1; start=1; browser=1; check=0
 usage() {
   cat <<'HELP'
-Usage: bash setup.sh [--provider claude|kiro|codex|openai] [--skip-login] [--no-start] [--no-open] [--check]
+Usage: bash setup.sh [--provider claude|kiro|codex|openai|opencode-go] [--skip-login] [--no-start] [--no-open] [--check]
 
 Installs the dashboard and Python dependencies, guides AI sign-in, and starts
 the local dashboard and bot API at http://127.0.0.1:8100.
@@ -16,6 +16,9 @@ Supported: macOS and Linux. Your saved profile and answers are kept on reruns.
 
 --provider     Choose the AI assistant to install/configure (keeps a saved choice).
                codex uses an installed Codex CLI for text only.
+               opencode-go uses the direct text subscription API (no CLI).
+               At https://opencode.ai/console select the subscribed workspace, then open
+               Account > Personal API keys for OPENCODE_GO_API_KEY. OPENCODE_GO_MODEL is optional.
                openai is a free or other OpenAI-compatible model (Ollama, Groq,
                OpenRouter, ...) for people without a Claude or Kiro subscription;
                see FREE_MODEL.md. The browser agent and web research still need
@@ -38,7 +41,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-case "$provider" in ''|claude|kiro|codex|openai) ;; *) echo 'Choose --provider claude, kiro, codex or openai.' >&2; exit 2 ;; esac
+case "$provider" in ''|claude|kiro|codex|openai|opencode-go) ;; *) usage >&2; exit 2 ;; esac
 case "$(uname -s)" in Darwin) platform=darwin ;; Linux) platform=linux ;; *) echo 'Use macOS or Linux for this local browser-automation setup.' >&2; exit 1 ;; esac
 find_python() {
   for candidate in python3.12 python3.13 python3.14 python3.11 python3; do
@@ -51,7 +54,7 @@ find_python() {
 node_ok() { command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||a===22&&b>=19?0:1)' 2>/dev/null; }
 saved_provider() {
   if [ -f .env ] && [ -x venv/bin/python ]; then
-    venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","codex-cli":"codex","openai":"openai"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))'
+    venv/bin/python -c 'from dotenv import dotenv_values; print({"claude-cli":"claude","kiro-cli":"kiro","codex-cli":"codex","openai":"openai","opencode-go":"opencode-go"}.get(dotenv_values(".env").get("LLM_BACKEND"), ""))'
   fi
 }
 codex_ready() {
@@ -66,7 +69,11 @@ if [ "$check" -eq 1 ]; then
   done
   if find_python; then echo "Ready: $python_bin"; else echo 'Missing: Python 3.11+'; failed=1; fi
   if node_ok; then echo 'Ready: Node.js 22.19+'; else echo 'Missing: Node.js 22.19+'; failed=1; fi
-  if [ "${provider:-$(saved_provider 2>/dev/null || true)}" = codex ]; then
+  provider=${provider:-$(saved_provider 2>/dev/null || true)}
+  if [ "$provider" = opencode-go ]; then
+    if [ -x venv/bin/python ]; then python_bin=venv/bin/python; fi
+    if [ -z "${python_bin:-}" ] || ! "$python_bin" scripts/setup_defaults.py opencode-go --check; then failed=1; fi
+  elif [ "$provider" = codex ]; then
     if codex_ready; then echo 'Ready: Codex CLI installed (text only)'; else failed=1; fi
   elif command -v claude >/dev/null || command -v kiro-cli >/dev/null; then echo 'Ready: AI assistant installed (sign-in checked when preparing answers)'
   elif grep -qE "^LLM_BACKEND=['\"]?openai" .env 2>/dev/null; then echo 'Ready: OpenAI-compatible model (LLM_BACKEND=openai)'
@@ -135,15 +142,15 @@ if [ -z "$provider" ]; then provider=$(saved_provider); fi
 if [ -z "$provider" ]; then
   if command -v claude >/dev/null; then provider=claude
   elif command -v kiro-cli >/dev/null; then provider=kiro
-  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro/codex/openai, default claude]: ' provider; provider=${provider:-claude}
+  elif [ -t 0 ]; then read -r -p 'Choose your AI assistant [claude/kiro/codex/openai/opencode-go, default claude]: ' provider; provider=${provider:-claude}
   else provider=claude; fi
 fi
 case "$provider" in
   claude) binary=claude; installer=https://claude.ai/install.sh ;;
   kiro) binary=kiro-cli; installer=https://cli.kiro.dev/install ;;
   codex) codex_ready || exit 1; binary=codex ;;
-  openai) binary='' ;;  # a model server: nothing to install here
-  *) echo 'Choose claude, kiro, codex or openai and run setup again.' >&2; exit 2 ;;
+  openai|opencode-go) binary='' ;;
+  *) usage >&2; exit 2 ;;
 esac
 if [ -n "$binary" ]; then
   if [ "$provider" != codex ] && ! command -v "$binary" >/dev/null; then
@@ -159,7 +166,11 @@ if [ -n "$binary" ]; then
     esac
   fi
 fi
-venv/bin/python scripts/setup_defaults.py "$provider"
+if [ "$provider" = opencode-go ] && [ "$login" -eq 0 ]; then
+  venv/bin/python scripts/setup_defaults.py "$provider" --no-prompt
+else
+  venv/bin/python scripts/setup_defaults.py "$provider"
+fi
 if [ "$provider" = openai ]; then
   # A free model: check now that it answers, including a request as long as a job-ranking call.
   if ! venv/bin/python -m common.model_check; then
