@@ -665,10 +665,10 @@ def apply_to(
         if settings.native_board_only:
             url = ext._current_url(driver)
             if not _on_board(board, url):
-                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "posting left the job board")
+                return ext.native_referral(settings, job, profile, url=url, dry_run=dry_run)
             native_buttons = [button for button in buttons if _on_board_control(board, url, button)]
-            if not native_buttons and (buttons or _controls(driver, board.external)):
-                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "off-board Apply control skipped")
+            if not native_buttons and (off_board := buttons or _controls(driver, board.external)):
+                return ext.native_referral(settings, job, profile, controls=off_board, dry_run=dry_run)
             buttons = native_buttons
         else:
             buttons += _controls(driver, board.external)
@@ -685,8 +685,8 @@ def apply_to(
         checked = job
         second = []
         if board.second_apply:
-            if settings.native_board_only and not _on_board(board, ext._current_url(driver)):
-                return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "Apply left the job board")
+            if settings.native_board_only and not _on_board(board, url := ext._current_url(driver)):
+                return ext.native_referral(settings, job, profile, url=url, dry_run=dry_run)
             second = _wait_for_controls(driver, board.second_apply, AFTER_CLICK_WAIT_S)
             checked = replace(job, url=ext._current_url(driver))
             # Cutshort keeps the public Apply link after an application. Its
@@ -698,7 +698,7 @@ def apply_to(
                 if settings.native_board_only and (
                     not _on_board(board, checked.url) or not _on_board_control(board, checked.url, second[0])
                 ):
-                    return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "off-board Apply control skipped")
+                    return ext.native_referral(settings, job, profile, url=checked.url, controls=second[:1], dry_run=dry_run)
                 before = _field_labels(driver)
                 ext._click(driver, second[0])
         wait_options = {"native_only": True} if settings.native_board_only else {}

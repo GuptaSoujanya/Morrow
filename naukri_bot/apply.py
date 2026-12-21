@@ -478,14 +478,12 @@ def apply_to_job(
                 % (_visible_control_texts(driver) or "no visible buttons or links"),
             )
         if classification == "external":
-            text = _element_text(button) or "Apply on company site"
-            logger.info(
-                "Skipping job %s: %r leaves Naukri, consumes no Naukri quota, "
-                "and cannot be tracked as a Naukri application",
-                job.job_id,
-                text,
-            )
-            return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "external button: %s" % text)
+            if settings.native_board_only:
+                from sites_bot.external import native_referral
+
+                return native_referral(settings, job, profile, controls=[button])
+            return _result(job, ApplyStatus.EXTERNAL_SKIPPED,
+                           "external button: %s" % (_element_text(button) or "Apply on company site"))
 
         _watch_apply_calls(driver)
         click_attempted = True
