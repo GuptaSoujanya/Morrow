@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Mapping
 from datetime import date
 import hashlib
 import json
@@ -27,13 +28,18 @@ from . import ai_cli, answer_learning, os_compat
 from .answers import AnswerBook, _profile_fingerprint, parse_answers
 from .llm import OpenAICompatibleClient, _extract_json
 from .models import Settings
+from .onboard import discard_model_on_go_switch
 from .profile import ProfileError, _dates_as_text, extract_pdf_text, load_profile
 from .shared_files import atomic_write_text, locked_file
 
 MAX_RESUME_BYTES = 5 * 1024 * 1024
 PROVIDER_BINARIES = {'claude': 'claude', 'kiro': 'kiro-cli', 'codex': 'codex'}
 # The LLM_BACKEND each choice sets; openai is any OpenAI-compatible model (Ollama, OpenAI, Groq, ...).
-BACKENDS = {'claude': 'claude-cli', 'kiro': 'kiro-cli', 'codex': 'codex-cli', 'openai': 'openai'}
+BACKENDS = {'claude': 'claude-cli', 'kiro': 'kiro-cli', 'codex': 'codex-cli', 'openai': 'openai',
+            'opencode-go': 'opencode-go'}
+GO_KEY = 'OPENCODE_GO_API_KEY'
+GO_HELP = (f'Set {GO_KEY} in Preferences → AI & tools or in your private .env file, '
+           'and check your key and usage at https://opencode.ai/console')
 TEXT_FIELDS = {'full_name', 'email', 'phone', 'current_location', 'highest_qualification', 'work_authorization'}
 LIST_FIELDS = {'titles', 'skills', 'preferred_locations'}
 NUMBER_FIELDS = {'total_experience_years': 80, 'notice_period_days': 730, 'current_ctc_lpa': 10000, 'expected_ctc_lpa': 10000}
@@ -81,7 +87,7 @@ class SetupError(ValueError):
 
 def _setup_provider(value):
     if not isinstance(value, str) or value not in BACKENDS:
-        raise SetupError(400, 'Choose Claude, Kiro, Codex, or an OpenAI-compatible model.')
+        raise SetupError(400, 'Choose Claude, Kiro, Codex, OpenCode Go, or an OpenAI-compatible model.')
     return value
 
 
@@ -89,7 +95,14 @@ def _failed(provider):
     """Who could not finish, and what to check."""
     if provider == 'openai':
         return 'your AI model', 'Check LLM_BASE_URL, LLM_MODEL and LLM_API_KEY in My profile & files, and that the server is running'
+    if provider == 'opencode-go':
+        return 'OpenCode Go', GO_HELP
     return provider.title(), 'Check your AI sign-in and available usage'
+
+
+def _go_value(values: Mapping[str, str | None], key: str) -> str:
+    """A cleared workspace Go preference must not revive a stale process value."""
+    return ((values[key] if key in values else os.getenv(key)) or '').strip()
 
 
 def _text(value, label, limit=3000):
@@ -277,6 +290,20 @@ class LocalSetup:
                         llm_api_key=pick('LLM_API_KEY'),
                         llm_timeout_s=int(timeout) if timeout.isdigit() else Settings.llm_timeout_s)
 
+    def _ask_text(self, prompt: str, provider: str) -> str:
+        settings = None
+        if provider == 'openai':
+            settings = self._api_settings()
+        if provider == 'opencode-go':
+            values = dotenv_values(self.path('.env'))
+            key = _go_value(values, GO_KEY)
+            if not key:
+                raise SetupError(400, GO_HELP + '.')
+            settings = Settings(llm_backend=provider, opencode_go_api_key=key,
+                                opencode_go_model=_go_value(values, 'OPENCODE_GO_MODEL'))
+        return self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event,
+                        settings=settings)
+
     def _revision(self):
         manifest = self._manifest()
         value = [self._read('user/inputs/profile.yaml'), manifest.get('resume'), manifest.get('provider'),
@@ -307,7 +334,8 @@ class LocalSetup:
                     'complete': bool(data.get('complete') and self.path('user/inputs/answers.txt').is_file()),
                     'needs_setup': not profile or bool(data and not data.get('complete')),
                     'providers': {**{name: bool(shutil.which(binary)) for name, binary in PROVIDER_BINARIES.items()},
-                                  'openai': bool(model.llm_model)},
+                                  'openai': bool(model.llm_model),
+                                  'opencode-go': bool(_go_value(existing_env, GO_KEY))},
                     'api_model': {'model': model.llm_model,
                                   'base_url': model.llm_base_url or OpenAICompatibleClient.DEFAULT_BASE_URL},
                     'pdf_reader': bool(shutil.which('pdftotext')), 'storage_path': str(self.root / 'user'),
@@ -342,10 +370,14 @@ class LocalSetup:
         with locked_file(self.path('.env')):
             original = self._read('.env')
             replaced = list(updates)
-            if BACKENDS[provider] != 'openai' and dotenv_values(self.path('.env')).get('LLM_BACKEND') == 'openai':
-                # LLM_MODEL named the other server's model; the CLI chosen now would be started with it.
+            previous = dotenv_values(self.path('.env')).get('LLM_BACKEND')
+            if discard_model_on_go_switch(previous, updates['LLM_BACKEND']) or (
+                previous == 'openai' and provider in PROVIDER_BINARIES
+            ):
                 replaced.append('LLM_MODEL')
-            lines = [line for line in original.splitlines() if not re.match(r'^\s*(?:export\s+)?(' + '|'.join(replaced) + r')\s*=', line)]
+            key_pattern = '|'.join(replaced)
+            lines = [line for line in original.splitlines()
+                     if not re.match(r"^\s*(?:export\s+)?('?)(?:" + key_pattern + r")\1\s*=", line)]
             if not original:
                 lines = ['# Local Morrow settings. Never commit this file.', 'DRY_RUN=true', 'ANSWER_MODE=auto']
             present = {line.split('=', 1)[0].strip().removeprefix('export ').strip() for line in lines if '=' in line}
@@ -478,8 +510,7 @@ class LocalSetup:
                       'Suggest work_mode_preference only if explicitly stated. Skills must use spellings found in the resume. '
                       'Salary fields are LPA (lakh INR/year); omit other currencies. Maximum 50 fields. '
                       'Allowed keys and value types: ' + json.dumps(schema) + '\nRESUME:\n' + resume_text[:60000])
-            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event,
-                              settings=self._api_settings() if provider == 'openai' else None)
+            output = self._ask_text(prompt, provider)
             profile, sources = resume_profile(output, resume_text)
             fallback = resume_basics(resume_text)
             profile = {**fallback, **profile, 'extra_facts': {**fallback.get('extra_facts', {}), **profile.get('extra_facts', {})}}
@@ -524,7 +555,9 @@ class LocalSetup:
                 if not self._api_settings().llm_model:
                     raise SetupError(400, 'Set LLM_MODEL, and LLM_BASE_URL and LLM_API_KEY if your model needs them, '
                                           'in My profile & files, then retry.')
-            elif not shutil.which(PROVIDER_BINARIES[provider]):
+            if provider == 'opencode-go' and not _go_value(dotenv_values(self.path('.env')), GO_KEY):
+                raise SetupError(400, GO_HELP + '.')
+            if provider in PROVIDER_BINARIES and not shutil.which(PROVIDER_BINARIES[provider]):
                 if provider == 'codex':
                     raise SetupError(400, 'Install the OpenAI Codex CLI, run codex login, then retry.')
                 raise SetupError(400, f'{provider.title()} is not installed. Run bash setup.sh --provider {provider}, then retry.')
@@ -547,8 +580,7 @@ class LocalSetup:
                       'Return ONLY JSON: {"questions":[{"field":"one of the supplied fact keys","question":"a screening question answered exactly by that field"}]}. '
                       'Include every fact at least once. Do not combine fields, infer facts, or claim skill-specific years from total experience. '
                       'No salary conversions. No tools. No answers or commentary. Maximum 50 questions.\nFACTS:\n' + json.dumps(facts) + '\nRESUME:\n' + loaded.resume_text[:24000])
-            output = self.ask(prompt, cli=provider, timeout_s=180, web=False, cancel_event=self.cancel_event,
-                              settings=self._api_settings() if provider == 'openai' else None)
+            output = self._ask_text(prompt, provider)
             parsed = _extract_json(output)
             rows = parsed.get('questions') if parsed else None
             if not isinstance(rows, list) or not 1 <= len(rows) <= 50:

@@ -3,15 +3,21 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
+from typing import TypedDict, Unpack
 
 import pytest
 import yaml
+from dotenv import dotenv_values
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from pdf_helpers import pdf_bytes
+from common.answers import AnswerEngine
 from common.local_setup import LocalSetup, SetupError, resume_profile
+from common.models import Settings
+from common.profile import load_profile
 
 RESUME = '''Example Candidate
 candidate@example.com | +91 5555555555 | Pune
@@ -36,6 +42,11 @@ FIELDS = [
     ('employment_history', 'Software Engineer at Example Ltd, Jan 2022 - Present', 'Software Engineer at Example Ltd, Jan 2022 - Present'),
     ('linkedin_url', 'linkedin.com/in/example-candidate', 'linkedin.com/in/example-candidate'),
 ]
+
+
+class AskOptions(TypedDict):
+    timeout_s: int
+    cancel_event: threading.Event
 
 
 def result(fields=FIELDS):
@@ -123,10 +134,6 @@ def test_failure_keeps_resume_and_contacts_then_retry_recovers(setup):
 
 
 def test_retry_saved_pdf_with_codex_then_prepare_grounded_answers(setup, tmp_path, monkeypatch):
-    from common.answers import AnswerEngine
-    from common.models import Settings
-    from common.profile import load_profile
-
     setup.path('.env').write_text('PIPELINE_AI_CLI=kiro\nLLM_BACKEND=claude-cli\n')
     setup.ask = lambda *a, **kw: 'not JSON'
     upload(setup, provider='claude')
@@ -161,6 +168,103 @@ if 'RESUME:' in prompt and 'Example Candidate' in prompt:
     resolver = AnswerEngine(None, None, load_profile(settings), settings)
     resolver._refresh_fingerprint()
     assert resolver.book.answer_for('Which number should we call?') == '+91 5555555555'
+
+
+def test_go_upload_and_retry_before_save_then_prepare_answers(
+        setup: LocalSetup, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    pdf_reader = shutil.which('pdftotext')
+    monkeypatch.setattr(shutil, 'which', lambda binary: pdf_reader if binary == 'pdftotext' else None)
+    for name in ('LLM_MODEL', 'LLM_API_KEY', 'LLM_BASE_URL', 'OPENCODE_GO_MODEL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('OPENCODE_GO_API_KEY', 'synthetic-stale-process-key')
+    first_key, edited_key = 'synthetic-initial-go-key', 'synthetic-edited-go-key'
+    env = setup.path('.env')
+    env.write_text(f'LLM_BACKEND=claude-cli\nPIPELINE_AI_CLI=kiro\nOPENCODE_GO_API_KEY={first_key}\n')
+    calls: list[tuple[str, bool, str, str]] = []
+
+    def ask(prompt: str, *, cli: str, web: bool, settings: Settings, **_kwargs: Unpack[AskOptions]) -> str:
+        calls.append((cli, web, settings.opencode_go_api_key, settings.opencode_go_model))
+        assert settings.llm_backend == 'opencode-go'
+        assert not (settings.llm_base_url or settings.llm_api_key or settings.llm_model)
+        if settings.opencode_go_api_key == first_key:
+            raise RuntimeError(f'Synthetic provider failure with {first_key}')
+        if 'FACTS:' in prompt:
+            return '{"questions":[{"field":"phone","question":"Which number should we call?"}]}'
+        return result()
+
+    setup.ask = ask
+    initial = setup.status()
+    assert initial['provider'] == 'claude' and initial['providers']['opencode-go'] is True
+    assert initial['providers']['openai'] is False
+    upload(setup, provider='opencode-go')
+    failed = wait(setup)
+    assert calls == [('opencode-go', False, first_key, '')]
+    assert failed['extraction']['state'] == 'error'
+    assert 'https://opencode.ai/console' in failed['extraction']['message']
+    assert failed['profile_draft']['email'] == 'candidate@example.com'
+
+    env.write_text(f'LLM_BACKEND=claude-cli\nPIPELINE_AI_CLI=kiro\nOPENCODE_GO_API_KEY={edited_key}\n'
+                   'OPENCODE_GO_MODEL=edited-go-model\n')
+    reopened = LocalSetup(setup.root, ask=ask)
+    reopened.extract_resume({'revision': failed['revision']})
+    state = wait(reopened)
+    assert state['extraction']['state'] == 'ready' and state['resume'] == failed['resume']
+    assert state['provider'] == 'opencode-go' and not state['providers']['openai']
+    assert dotenv_values(env)['LLM_BACKEND'] == 'claude-cli'
+
+    saved = reopened.save({'revision': state['revision'], 'profile': state['profile_draft']})
+    runtime = reopened.runtime_environment()
+    assert runtime['LLM_BACKEND'] == 'opencode-go' and runtime['PIPELINE_AI_CLI'] == 'kiro'
+    assert dotenv_values(env)['BROWSER_AGENT'] == 'false'
+    reopened.start({'revision': saved['revision']})
+    reopened.worker.join(5)
+    final = reopened.status()
+    assert final['complete'] and final['generation']['state'] == 'ready'
+    settings = Settings(profile_path=str(reopened.path('user/inputs/profile.yaml')),
+                        resume_path=str(reopened.path('user/resume/onboarding.pdf')),
+                        data_dir=str(reopened.path('user/inputs')))
+    resolver = AnswerEngine(None, None, load_profile(settings), settings)
+    resolver._refresh_fingerprint()
+    assert resolver.book.answer_for('Which number should we call?') == '+91 5555555555'
+    assert calls == [('opencode-go', False, first_key, ''),
+                     ('opencode-go', False, edited_key, 'edited-go-model'),
+                     ('opencode-go', False, edited_key, 'edited-go-model')]
+    manifest = reopened.path('user/inputs/setup.json').read_text()
+    for payload in (failed, final, runtime, manifest, caplog.text):
+        assert first_key not in str(payload) and edited_key not in str(payload)
+    assert 'OPENCODE_GO_API_KEY' not in runtime
+
+
+def test_go_missing_key_does_not_use_generic_api_or_codex(
+        setup: LocalSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('OPENCODE_GO_API_KEY', 'synthetic-stale-process-key')
+    assert setup.status()['providers']['opencode-go'] is True
+    setup.path('.env').write_text('LLM_BACKEND=opencode-go\nOPENCODE_GO_API_KEY=\n'
+                                 'LLM_MODEL=generic-model\nLLM_API_KEY=synthetic-generic-key\n')
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, 'which', lambda binary: '/test/codex' if binary == 'codex' else real_which(binary))
+    calls: list[str] = []
+
+    def ask(_prompt: str, *, cli: str, web: bool, settings: Settings | None, **_kwargs: Unpack[AskOptions]) -> str:
+        calls.append(cli)
+        return result()
+
+    setup.ask = ask
+    initial = setup.status()
+    assert initial['provider'] == 'opencode-go'
+    assert initial['providers']['opencode-go'] is False
+    assert initial['providers']['openai'] is True and initial['providers']['codex'] is True
+
+    upload(setup, provider='opencode-go')
+    state = wait(setup)
+    assert state['extraction']['state'] == 'error'
+    assert 'OPENCODE_GO_API_KEY' in state['extraction']['message']
+    profile, _ = resume_profile(result(), RESUME)
+    saved = setup.save({'revision': state['revision'], 'profile': profile})
+    with pytest.raises(SetupError, match=r'OPENCODE_GO_API_KEY.*https://opencode\.ai/console') as blocked:
+        setup.start({'revision': saved['revision']})
+    assert blocked.value.status == 400
+    assert not calls
 
 
 def test_inflight_is_deduplicated_and_cannot_race_profile_writes(setup):

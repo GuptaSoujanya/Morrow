@@ -202,3 +202,37 @@ def test_another_model_needs_no_cli_and_is_read_from_env_as_it_is_now(setup, mon
     setup.save({'revision': setup.status()['revision'], 'profile': PROFILE, 'provider': 'claude'})
     env = dotenv_values(setup.path('.env'))
     assert env['LLM_BACKEND'] == 'claude-cli' and 'LLM_MODEL' not in env
+
+
+@pytest.mark.parametrize('previous,provider,backend', [
+    ('openai', 'openai', 'openai'),
+    ('openai', 'codex', 'codex-cli'),
+    ('openai', 'claude', 'claude-cli'),
+    ('openai', 'kiro', 'kiro-cli'),
+    ('codex-cli', 'openai', 'openai'),
+])
+def test_go_switch_preserves_independent_settings_and_only_keeps_the_openai_model_for_openai(
+        setup: local_setup.LocalSetup, previous: str, provider: str, backend: str) -> None:
+    preserved = {
+        'LLM_BASE_URL': 'http://localhost:11434/v1',
+        'LLM_API_KEY': 'synthetic-generic-key', 'OPENCODE_GO_API_KEY': 'synthetic-go-key',
+        'OPENCODE_GO_MODEL': 'go-model', 'BROWSER_AGENT': 'false',
+        'BROWSER_AGENT_MODEL': 'sonnet', 'BROWSER_AGENT_LIMIT': '3', 'DAILY_QUOTA': '6',
+    }
+    path = setup.path('.env')
+    path.write_text(f"LLM_BACKEND={previous}\nexport 'LLM_MODEL'=previous-model\nPIPELINE_AI_CLI=kiro\n"
+                    + ''.join(f'{key}={value}\n' for key, value in preserved.items()))
+
+    for _ in range(2):
+        state = setup.save({'revision': setup.status()['revision'], 'profile': PROFILE, 'provider': 'opencode-go'})
+        assert state['provider'] == 'opencode-go'
+        env = dotenv_values(path)
+        assert env['LLM_BACKEND'] == 'opencode-go' and env['PIPELINE_AI_CLI'] == 'kiro'
+        assert {key: env.get(key) for key in preserved} == preserved
+        assert env.get('LLM_MODEL') == ('previous-model' if previous == 'openai' else None)
+
+    setup.save({'revision': state['revision'], 'profile': PROFILE, 'provider': provider})
+    env = dotenv_values(path)
+    assert env['LLM_BACKEND'] == backend
+    assert env.get('LLM_MODEL') == ('previous-model' if previous == provider == 'openai' else None)
+    assert {key: env.get(key) for key in preserved} == preserved
