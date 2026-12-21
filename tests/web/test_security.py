@@ -1,6 +1,7 @@
 import http.client
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -168,3 +169,46 @@ def test_the_env_file_is_only_served_to_this_computer(site):
     assert status == 200 and data["text"] == "SECRET=1\n"
     assert call(site, "GET", "/api/file?name=.env")[0] == 400
     assert call(site, "GET", "/api/file?name=")[0] == 400
+
+
+def test_env_editor_keeps_the_go_key_write_only(site: server.ControlServer, tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    assignments = "OPENCODE_GO_API_KEY=fixture-old\nexport 'OPENCODE_GO_API_KEY' = 'fixture-saved\ncontinued'\n"
+    env.write_text(assignments + "SECRET=1\n", encoding="utf-8")
+    if os.name == "posix":
+        env.chmod(0o644)
+
+    status, data = call(site, "GET", "/api/file?name=env")
+    assert status == 200
+    marker = "OPENCODE_GO_API_KEY=[saved Go key]\n"
+    assert data == {"name": "env", "path": ".env", "exists": True, "line": None,
+                    "text": marker * 2 + "SECRET=1\n"}
+
+    edited = data["text"].replace("SECRET=1", "SECRET=2")
+    assert call(site, "POST", "/api/file", {"name": "env", "text": edited}) == (200, {"ok": True})
+    assert env.read_text(encoding="utf-8") == assignments + "SECRET=2\n"
+    if os.name == "posix":
+        assert env.stat().st_mode & 0o777 == 0o600
+
+    for replacement, expected in (("fixture-rotated", marker), ("", "OPENCODE_GO_API_KEY=\n")):
+        updated = edited.replace(marker * 2, f"OPENCODE_GO_API_KEY={replacement}\n")
+        assert call(site, "POST", "/api/file", {"name": "env", "text": updated}) == (200, {"ok": True})
+        assert env.read_text(encoding="utf-8") == updated
+        status, data = call(site, "GET", "/api/file?name=env")
+        assert status == 200 and data["text"] == expected + "SECRET=2\n"
+
+    assert not list(tmp_path.rglob("*.bak"))
+
+
+def test_env_editor_rejects_malformed_go_assignments_without_echoing_them(
+    site: server.ControlServer, tmp_path: Path,
+) -> None:
+    malformed = "export 'OPENCODE_GO_API_KEY' = 'fixture-unclosed\n"
+    env = tmp_path / ".env"
+    status, data = call(site, "POST", "/api/file", {"name": "env", "text": malformed})
+    assert status == 400 and set(data) == {"error"} and "fixture-unclosed" not in data["error"]
+    assert env.read_text(encoding="utf-8") == "SECRET=1\n"
+
+    env.write_text(malformed, encoding="utf-8")
+    status, data = call(site, "GET", "/api/file?name=env")
+    assert status == 400 and set(data) == {"error"} and "fixture-unclosed" not in data["error"]

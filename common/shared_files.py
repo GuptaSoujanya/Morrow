@@ -23,7 +23,7 @@ def locked_file(path: Union[str, Path]) -> Iterator[Path]:
         os.close(descriptor)
 
 
-def atomic_write_text(path: Union[str, Path], text: str) -> None:
+def atomic_write_text(path: Union[str, Path], text: str, *, newline: str | None = None) -> None:
     """Publish a complete UTF-8 file; callers lock around read/modify/write steps."""
     target = Path(path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -33,7 +33,7 @@ def atomic_write_text(path: Union[str, Path], text: str) -> None:
         mode = 0o600
     descriptor, temporary = tempfile.mkstemp(prefix=".%s-" % target.name, dir=str(target.parent))
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline=newline) as handle:
             os_compat.chmod(temporary, mode, fd=handle.fileno())
             handle.write(text)
             handle.flush()

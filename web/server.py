@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit, quote
 
-from common import os_compat
+from common import go_credentials, os_compat
 
 from . import state, waiting
 from .state import Command
@@ -701,7 +701,10 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/waiting":
                 self.json(waiting.waiting_json(query))
             elif route == "/api/file":
-                self.json(file_json(query.get("name", "")))
+                data = file_json(query.get("name", ""))
+                if data["name"] == "env":
+                    data["text"] = go_credentials.masked(data["text"])
+                self.json(data)
             else:
                 self.error(HTTPStatus.NOT_FOUND, "not found")
         except (ValueError, TypeError) as exc:
@@ -770,12 +773,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({"ok": True, "read": sorted(state.studied())})
             elif route == "/api/file":
                 name = str(data.get("name", ""))
-                if name not in files():
+                path = files().get(name)
+                if path is None:
                     raise ValueError(f"unknown file {name!r}")
                 text = data.get("text")
                 if not isinstance(text, str):
                     raise ValueError("send the file's text")
-                files()[name].write_text(text, encoding="utf-8")
+                if name == "env":
+                    from common.shared_files import atomic_write_text, locked_file
+
+                    with locked_file(path) as target:
+                        exists = target.exists()
+                        current = target.read_text(encoding="utf-8") if exists else ""
+                        restored = go_credentials.restore(text, current)
+                        if exists:
+                            os_compat.chmod(target, 0o600)
+                        atomic_write_text(target, restored)
+                else:
+                    path.write_text(text, encoding="utf-8")
                 self.json({"ok": True})
             elif route == "/api/answer":
                 state.save_answer(int(data.get("line") or 0), str(data.get("answer", "")), state.ANSWERS)
