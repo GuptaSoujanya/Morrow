@@ -292,6 +292,7 @@ class LLMBackend:
     ANTHROPIC = "anthropic"
     # Any OpenAI-compatible chat API: Ollama or LM Studio here, or OpenAI, Groq, OpenRouter, Gemini.
     OPENAI = "openai"
+    OPENCODE_GO = "opencode-go"
     NONE = "none"
 
 
@@ -443,6 +444,8 @@ class Settings:
     # (empty for a server on this computer such as Ollama).
     llm_base_url: str = ""
     llm_api_key: str = ""
+    opencode_go_api_key: str = field(default="", repr=False)
+    opencode_go_model: str = ""  # Empty selects the adapter's default.
     llm_timeout_s: int = 90
     answer_mode: str = AnswerMode.AUTO
     # A question no fact answers gets a second, judged pass in auto mode: 0 years
