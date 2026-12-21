@@ -6,8 +6,7 @@
     python3 -m pipeline learn [--done]
     python3 -m pipeline onboard      # the first run: your resume and facts into user/ (common/onboard.py)
 
-A run that finds no user/inputs/profile.yaml starts with onboarding when a person
-is at the terminal, and stops with a pointer to it otherwise.
+A first full run without user/inputs/profile.yaml stops with a pointer to onboarding.
 
 Stages, in order. Each is recorded in user/memory/ the moment it ends; a second run
 the same day skips the done ones and retries the rest.
@@ -19,13 +18,12 @@ the same day skips the done ones and retries the rest.
                         app password, else the signed-in browser after the lanes finish)
 1. profile:naukri       the Naukri headline toggle, then the Playwright agent reviews the whole
                         profile (naukri_bot.update_profile --review)
-2. profile:linkedin     the LinkedIn profile via the Playwright agent (linkedin_bot.update_profile)
-3. profile:<board>      each board's profile via its own bot (<board>_bot.update_profile, Playwright agent);
+2. profile:<board>      each configured board's profile via its own bot (<board>_bot.update_profile, Playwright agent);
                         creates the account and profile first when the board has none
-4. apply:naukri and apply:<board>  native applications against today's per-board targets
-6. research:resume      any missing user/research/resume-learning file, written by the AI CLI
-7. brief:<agent>        goal, system-design, papers, tech-news, companies, repositories
-8. Host stages          apply:careers, browser mail if configured, research:companies, optional
+3. apply:naukri and apply:<board>  native applications against today's per-board targets
+4. research:resume      any missing user/research/resume-learning file, written by the AI CLI
+5. brief:<agent>        goal, system-design, papers, tech-news, companies, repositories
+6. Host stages          apply:careers, browser mail if configured, research:companies, optional
                         outreach, then diagnose and the cumulative tracker workbook
 
 Every site runs at the same time, each site's profile then apply stage in its own
@@ -110,12 +108,6 @@ def _bot(name: str, module: str, flags: List[str], work: Callable[[], int]) -> S
 
 def _naukri_profile(flags: List[str]) -> int:
     from naukri_bot import update_profile
-
-    return update_profile.main(flags)
-
-
-def _linkedin_profile(flags: List[str]) -> int:
-    from linkedin_bot import update_profile
 
     return update_profile.main(flags)
 
@@ -226,7 +218,7 @@ def own_profile_stages(args: argparse.Namespace, browser: List[Stage]) -> List[S
     A single-process run used to open every board in the Naukri profile folder, so
     two bots in one hour fought over one profile lock and a board's Google sign-in
     changed what Naukri saw next morning. Only bot stages (those with a command)
-    for board lanes are redirected; Naukri and LinkedIn keep their own profiles.
+    for board lanes are redirected; Naukri keeps its own profile.
     """
     stages = []
     for stage in browser:
@@ -283,8 +275,6 @@ def build_stages(args: argparse.Namespace, boards: List[str], saved_scope: Seque
     naukri_flags = dry + common + ["--review"]
     stages.append(_bot("profile:naukri", "naukri_bot.update_profile", naukri_flags,
                        lambda: _naukri_profile(naukri_flags)))
-    stages.append(_bot("profile:linkedin", "linkedin_bot.update_profile", dry + common,
-                       lambda: _linkedin_profile(dry + common)))
     board_flags = dry + common + ["--create-profile"]
     for name in boards:
         stages.append(_bot("profile:%s" % name, "%s_bot.update_profile" % name, board_flags,
@@ -663,7 +653,23 @@ def main(argv: Optional[List[str]] = None, today: Optional[date] = None) -> int:
     if args.command == "onboard":
         from common import onboard
         return onboard.main(onboard_args)
-    saved_scope = mem.planned() if args.command == "continue" and not args.only and not args.fresh else []
+    continuing = args.command == "continue" and not args.fresh
+    recorded = mem.recorded_plan() if continuing else []
+    retired_requests = memory_module.RETIRED_DAILY_STAGES.intersection(args.only)
+    unsupported = retired_requests.difference(recorded)
+    if unsupported:
+        logger.error("Unsupported Daily Flow stage: %s", ", ".join(sorted(unsupported)))
+        return EXIT_CONFIG
+    if continuing and not args.only and not recorded and "plan" in mem.today:
+        logger.info("[pipeline] The saved workflow has no planned stages; nothing to run.")
+        return EXIT_OK
+    # A recorded retired selector marks a legacy replay: keep groups within the
+    # saved scope, but still honor supported stages explicitly named alongside it.
+    replay = bool(retired_requests) or (bool(recorded) and not args.only)
+    saved_scope = mem.planned() if replay else []
+    if replay and not saved_scope and not set(args.only).difference(retired_requests):
+        logger.info("[pipeline] The saved workflow contains only retired stages; nothing to run.")
+        return EXIT_OK
     if not args.only and not saved_scope:
         from common import onboard
         if onboard.needs_onboarding():
@@ -681,8 +687,9 @@ def main(argv: Optional[List[str]] = None, today: Optional[date] = None) -> int:
         # The containers and this process share the ledger across Docker's file sharing,
         # where SQLite's WAL shared memory does not work; a rollback journal does.
         os.environ.setdefault("LEDGER_JOURNAL_MODE", "DELETE")
+
     def selection(every: List[Stage]) -> List[Stage]:
-        catalogue = [s for s in every if not saved_scope or s.name in saved_scope]
+        catalogue = [s for s in every if not replay or s.name in saved_scope or s.name in args.only]
         return selected(catalogue, args.only, args.skip)
 
     every = build_stages(args, boards, saved_scope)

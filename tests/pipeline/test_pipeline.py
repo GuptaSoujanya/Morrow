@@ -321,14 +321,14 @@ def test_a_crashing_stage_does_not_stop_the_day(tmp_path):
 def test_stage_order_and_selection():
     names = [s.name for s in run.build_stages(_args(), ["hirist", "instahyre"])]
     assert names == ["learn", "inbox:naukri", "inbox:hirist", "inbox:instahyre",
-                     "profile:naukri", "profile:linkedin", "profile:hirist", "profile:instahyre",
+                     "profile:naukri", "profile:hirist", "profile:instahyre",
                      "apply:naukri",
                      "apply:hirist", "apply:instahyre", "research:resume", "brief:goal",
                      "brief:system-design", "brief:papers", "brief:tech-news", "brief:companies", "brief:repositories",
                      "apply:careers", "research:companies", "diagnose", "tracker"]
     stages = run.build_stages(_args(), ["hirist"])
-    assert [s.name for s in run.selected(stages, ["profile"], [])] == ["profile:naukri", "profile:linkedin",
-                                                                       "profile:hirist"]
+    assert [s.name for s in run.selected(stages, ["profile"], [])] == ["profile:naukri", "profile:hirist"]
+    assert run.selected(stages, [], ["profile:linkedin"]) == stages
     assert [s.name for s in run.selected(stages, ["brief"], [])][0] == "brief:goal"
     assert "apply:naukri" not in [s.name for s in run.selected(stages, [], ["apply:naukri"])]
     assert [s.name for s in run.selected(stages, ["inbox"], [])] == ["inbox:naukri", "inbox:hirist"]
@@ -365,17 +365,24 @@ def test_board_profile_and_budgeted_apply_use_the_same_arguments_in_both_modes(m
     assert stages["apply:hirist"].command == ("pipeline.daily_boards", *seen[1][1])
 
 
-def test_naukri_and_linkedin_profile_stages_use_the_browser_agent(monkeypatch):
-    from linkedin_bot import update_profile as linkedin_profile
-    from naukri_bot import update_profile as naukri_profile
+def test_daily_profile_callbacks_and_lane_commands_review_only_naukri_and_configured_boards(monkeypatch):
+    import importlib
 
+    from linkedin_bot import update_profile as linkedin_profile
+
+    boards = ["hirist", "instahyre", "cutshort", "wellfound"]
     seen = []
-    monkeypatch.setattr(naukri_profile, "main", lambda flags: seen.append(("naukri", flags)) or 0)
-    monkeypatch.setattr(linkedin_profile, "main", lambda flags: seen.append(("linkedin", flags)) or 0)
-    work = {s.name: s.work for s in run.build_stages(_args(dry_run=True), [])}
-    work["profile:naukri"]()
-    work["profile:linkedin"]()
-    assert seen == [("naukri", ["--dry-run", "--review"]), ("linkedin", ["--dry-run"])]
+    for name in ["naukri", *boards]:
+        module = importlib.import_module(f"{name}_bot.update_profile")
+        monkeypatch.setattr(module, "main", lambda flags, name=name: seen.append((name, *flags)) or 0)
+    monkeypatch.setattr(linkedin_profile, "main", lambda _: pytest.fail("Daily Flow dispatched LinkedIn profile"))
+    profiles = run.selected(run.build_stages(_args(dry_run=True, env="synthetic.env", verbose=True), boards),
+                            ["profile"], [])
+    for stage in profiles:
+        stage.work()
+    flags = ["--dry-run", "--env", "synthetic.env", "-v"]
+    assert seen == [("naukri", *flags, "--review"), *((name, *flags, "--create-profile") for name in boards)]
+    assert [s.command for s in profiles] == [(f"{name}_bot.update_profile", *args) for name, *args in seen]
 
 
 def test_write_today_cuts_the_day_and_moves_on_after_done(tmp_path):

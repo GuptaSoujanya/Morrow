@@ -24,6 +24,7 @@ from . import paths
 
 MEMORY_DIR = paths.memory_dir()
 PROFILES_FILE = "profiles.json"
+RETIRED_DAILY_STAGES = frozenset({'profile:linkedin'})
 
 #: What a bot did to a board profile.
 PROFILE_CREATED = "created"
@@ -196,9 +197,12 @@ class Memory:
                     entry["last_error"].setdefault("resolved_at", at)
             self.today["stages"][name] = entry
 
+    def recorded_plan(self) -> List[str]:
+        """The saved scope, including retired names; older checkpoints only recorded stages."""
+        return list(self.today.get("plan", self.today["stages"]))
+
     def planned(self) -> List[str]:
-        """The day's stages: the last full plan, else every stage seen today."""
-        return list(self.today.get("plan") or self.today["stages"])
+        return [name for name in self.recorded_plan() if name not in RETIRED_DAILY_STAGES]
 
     def day_status(self) -> str:
         names = self.planned()
@@ -285,11 +289,14 @@ class Memory:
     def markdown(self) -> str:
         stages = {name: self.stage(name) for name in self.planned()}
         status = self.day_status()
+        if not stages and self.recorded_plan():
+            status = "retired workflow"
+        finished = self.today.get("completed_at") if status == DAY_DONE else None
         done = len(stages) - len(self.left())
         lines = ["# Pipeline checkpoint %s" % self.key, "",
                  "**Day: %s** (%d of %d stages done)%s" % (
                      status.upper(), done, len(stages),
-                     ", finished %s" % self.today["completed_at"] if self.today.get("completed_at") else ""), ""]
+                     ", finished %s" % finished if finished else ""), ""]
         if self.left():
             lines += ["Left: %s. Run `python3 -m pipeline continue`." % ", ".join(self.left()), ""]
         if stages:
