@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +32,13 @@ def _at(day: date) -> str:
     return datetime.combine(day, time(12)).astimezone(timezone.utc).isoformat()
 
 
+class WorkerClock(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        local = datetime.combine(Today.today(), time(1), timezone(timedelta(hours=5, minutes=30)))
+        return local.astimezone(tz) if tz is not None else local.replace(tzinfo=None)
+
+
 def _record(db: ledger.Ledger, job_id: str, status: str, *, click: bool = False, detail: str = "") -> None:
     db.record_attempt(ApplyResult(job_id=job_id, url="https://example.test", status=status,
                                   quota_consumed=click, detail=detail))
@@ -55,6 +62,62 @@ def test_invalid_or_historical_invocations_do_not_load_settings(
     monkeypatch.setattr(daily_boards.config, "load_settings", lambda *_: pytest.fail("settings loaded"))
     with pytest.raises(SystemExit, match="2"):
         daily_boards.main(["naukri", *argv])
+
+
+@pytest.mark.parametrize("argv", [
+    ["--grant", "1"],
+    ["--target", "1", "--budget-start", "2026-11-03T00:00:00+00:00"],
+    ["--grant", "-1", "--budget-start", "2026-11-03T00:00:00+00:00", "--budget-end", "2026-11-04T00:00:00+00:00"],
+    ["--grant", "1", "--budget-start", "2026-11-03T00:00:00", "--budget-end", "2026-11-04T00:00:00+00:00"],
+    ["--grant", "1", "--budget-start", "2026-11-03T00:00:00+00:00", "--budget-end", "invalid"],
+    ["--grant", "1", "--budget-start", "2026-11-04T00:00:00+00:00", "--budget-end", "2026-11-03T00:00:00+00:00"],
+])
+def test_invalid_grant_flags_are_rejected_before_settings(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daily_boards.config, "load_settings", lambda *_: pytest.fail("settings loaded"))
+
+    with pytest.raises(SystemExit, match="2"):
+        daily_boards.main(["naukri", *argv])
+
+
+@pytest.mark.parametrize(("start", "end"), [
+    ("2026-11-02T00:00:00+00:00", "2026-11-03T19:30:00+00:00"),
+    ("2026-11-04T00:00:00+00:00", "2026-11-05T00:00:00+00:00"),
+])
+def test_grant_does_not_launch_at_end_or_before_start(
+    start: str, end: str, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(daily_boards, "datetime", WorkerClock)
+    monkeypatch.setattr(cli, "main", lambda *args, **kwargs: pytest.fail("launched outside the grant window"))
+
+    assert daily_boards.main(["naukri", "--grant", "3", "--budget-start", start, "--budget-end", end,
+                              "--ignore-window"]) == run.EXIT_OK
+
+
+def test_coordinated_naukri_uses_supplied_window_not_worker_date(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = replace(settings, target_applications=2)
+    monkeypatch.setattr(daily_boards.config, "load_settings", lambda *_: settings)
+    monkeypatch.setattr(daily_boards, "datetime", WorkerClock)
+    monkeypatch.setattr(ledger, "_now", lambda: "2026-11-03T10:00:00+00:00")
+    with ledger.open_ledger(settings) as db:
+        _record(db, "before", ApplyStatus.APPLIED, click=True)
+    monkeypatch.setattr(ledger, "_now", lambda: WorkerClock.now(timezone.utc).isoformat())
+
+    def apply(flags: list[str], *, native_only: bool) -> int:
+        args = cli.parse_args(flags)
+        assert native_only
+        with ledger.open_ledger(settings) as db:
+            for index in range(args.limit):
+                _record(db, f"new:{index}", ApplyStatus.APPLIED, click=True)
+        return run.EXIT_OK
+
+    monkeypatch.setattr(cli, "main", apply)
+
+    assert daily_boards.main(["naukri", "--target", "4", "--grant", "3", "--budget-start", "2026-11-03T00:00:00+00:00",
+                              "--budget-end", "2026-11-04T00:00:00+00:00", "--ignore-window"]) == run.EXIT_OK
+    with ledger.open_ledger(settings) as db:
+        assert {row["job_id"] for row in db.recent_applications()} == {"before", "new:0"}
 
 
 def test_naukri_dry_run_subtracts_only_todays_confirmed_native_outcomes(
@@ -97,11 +160,17 @@ def test_naukri_rolling_click_quota_can_block_even_without_confirmations(
     assert "0/50" in caplog.text and "shortfall 50" in caplog.text
 
 
+@pytest.mark.parametrize("budget_case", [(None, 3, [3, 2]), (5, 3, [2, 1]), (2, None, [2, 1])])
 def test_board_browser_restart_keeps_daily_and_per_run_budgets(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    budget_case: tuple[int | None, int | None, list[int]],
 ) -> None:
-    settings = replace(settings, platform_limit=3)
+    grant, configured, expected = budget_case
+    settings = replace(settings, platform_limit=configured)
     monkeypatch.setattr(daily_boards.config, "load_settings", lambda *_: settings)
+    if grant is not None:
+        monkeypatch.setattr(daily_boards, "datetime", WorkerClock)
+        monkeypatch.setattr(ledger, "_now", lambda: WorkerClock.now(timezone.utc).isoformat())
     with ledger.open_ledger(settings) as db:
         _record(db, "hirist:before", ApplyStatus.APPLIED_PLATFORM)
         _record(db, "hirist:site", ApplyStatus.APPLIED_EXTERNAL)
@@ -134,9 +203,14 @@ def test_board_browser_restart_keeps_daily_and_per_run_budgets(
 
     monkeypatch.setattr(platforms, "run_board", apply_until_browser_closes)
 
-    assert daily_boards.main(["hirist", "--target", "5", "--ignore-window"]) == run.EXIT_OK
-    assert limits == [3, 2]
-    assert "4/5" in caplog.text and "shortfall 1" in caplog.text
+    budget = ["--target", "5"] if grant is None else [
+        "--target", "10", "--grant", str(grant), "--budget-start", "2026-11-03T00:00:00+00:00",
+        "--budget-end", "2026-11-04T00:00:00+00:00",
+    ]
+    assert daily_boards.main(["hirist", *budget, "--ignore-window"]) == run.EXIT_OK
+    assert limits == expected
+    if grant is None:
+        assert "4/5" in caplog.text and "shortfall 1" in caplog.text
 
 
 def test_board_terms_block_live_dispatch_even_when_named(
