@@ -105,6 +105,15 @@ class OnboardError(RuntimeError):
     pass
 
 
+GO_BACKEND = "opencode-go"
+
+
+def discard_model_on_go_switch(previous: str | None, backend: str) -> bool:
+    # While Go is selected, LLM_MODEL is reserved for a saved OpenAI endpoint.
+    return ((backend == GO_BACKEND and previous not in (GO_BACKEND, "openai")) or
+            (previous == GO_BACKEND and backend not in (GO_BACKEND, "openai")))
+
+
 # ---------------------------------------------------------------------------
 # Asking the person
 # ---------------------------------------------------------------------------
@@ -149,6 +158,24 @@ def _show(value: Any) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
     return str(value)
+
+
+def go_inputs(prompter: Prompter, key_configured: bool) -> dict[str, str]:
+    prompter.say("OpenCode Go uses a subscription API for text only. At https://opencode.ai/console select the "
+                 "subscribed workspace, then open Account > Personal API keys. "
+                 "Set OPENCODE_GO_API_KEY in the environment or your private .env. "
+                 "Optional live test (uses your subscription): python -m common.model_check")
+    values = {}
+    if not key_configured or "opencode_go_api_key" in prompter.answers:
+        values["OPENCODE_GO_API_KEY"] = prompter.ask("opencode_go_api_key", "OPENCODE_GO_API_KEY", secret=True)
+    values["OPENCODE_GO_MODEL"] = prompter.ask("opencode_go_model", "OPENCODE_GO_MODEL (blank to keep saved or default)")
+    return {name: value for name, value in values.items() if value}
+
+
+def quote_go_value(value: str) -> str:
+    if len(value.splitlines()) != 1 or "\n" in value or "\r" in value or "\x00" in value or "${" in value:
+        raise OnboardError("Go settings must be single-line literal values, without ${...} substitutions.")
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def _bool(value: Any, default: bool = False) -> bool:
@@ -316,7 +343,7 @@ class Onboarding:
     # -- steps -----------------------------------------------------------------
 
     def run(self) -> int:
-        self.say("Morrow first run: your files go under %s and nothing leaves this computer." % self.user_dir)
+        self.say("Morrow first run: your files go under %s. Using a hosted model sends resume text to that provider." % self.user_dir)
         self.layout()
         self.environment()
         self.client = self.client or self._client()
@@ -346,27 +373,42 @@ class Onboarding:
             os_compat.chmod(self.env_path, 0o600)
             self.written.append(self.env_path)
             self.say("Wrote %s from .env.example." % self.env_path)
+        settings: dict[str, str] = {}
         if self.user_dir.resolve() != (self.root / paths.DEFAULT_USER_DIR).resolve():
-            self._env(paths.USER_DIR_ENV, str(self.user_dir))
+            settings[paths.USER_DIR_ENV] = os.environ[paths.USER_DIR_ENV] = str(self.user_dir)
         current = load_settings(str(self.env_path))
         ask = self.prompter.ask
         email = ask("naukri_email", "Naukri sign-in email",
                     current.email if "@" in current.email and not current.email.endswith("@example.com") else "")
         if email:
-            self._env("NAUKRI_EMAIL", email)
+            settings["NAUKRI_EMAIL"] = email
             password = ask("naukri_password", "Naukri password (kept only in .env, blank to keep as is)", "", secret=True)
             if password:
-                self._env("NAUKRI_PASSWORD", password)
+                settings["NAUKRI_PASSWORD"] = password
         platforms = _list(ask("platforms", "Other boards to run, comma-separated (hirist, instahyre, cutshort, wellfound)",
                               current.platforms or ["hirist", "instahyre"]))
-        self._env("PLATFORMS", ",".join(platforms))
+        settings["PLATFORMS"] = ",".join(platforms)
         backend = str(ask("llm_backend", "Model backend for answers and writing",
                           _default_backend(current.llm_backend),
                           hint="claude-cli, codex-cli and kiro-cli use the CLI on your PATH; anthropic needs ANTHROPIC_API_KEY; "
                                "openai is any OpenAI-compatible API: Ollama or LM Studio on this computer, or "
                                "OpenAI, Groq, OpenRouter, Gemini with a key; "
+                               "opencode-go uses the OpenCode Go subscription API for text, without a CLI; "
                                "none answers only from your own words.")).strip()
-        self._env("LLM_BACKEND", backend)
+        settings["LLM_BACKEND"] = backend
+        if discard_model_on_go_switch(current.llm_backend, backend) and current.llm_model:
+            settings["LLM_MODEL"] = ""
+        if backend == GO_BACKEND:
+            from .go_credentials import write_setup_settings
+            from .shared_files import locked_file
+            go = go_inputs(self.prompter, bool(os.getenv("OPENCODE_GO_API_KEY", "").strip()))
+            serialized = {**settings, **{key: quote_go_value(value) for key, value in go.items()}}
+            with locked_file(self.env_path) as path:
+                write_setup_settings(path, path.read_bytes().decode('utf-8'), serialized)
+            os.environ.update(settings | go)
+            return
+        for name, value in settings.items():
+            self._env(name, value)
         if backend == LLMBackend.ANTHROPIC and not os.getenv("ANTHROPIC_API_KEY"):
             key = ask("anthropic_api_key", "ANTHROPIC_API_KEY", "", secret=True)
             if key:
@@ -384,9 +426,14 @@ class Onboarding:
                 self._env("LLM_API_KEY", key)
 
     def _client(self) -> Any:
+        settings = load_settings(str(self.env_path))
+        if settings.llm_backend == GO_BACKEND and not self.prompter.confirm(
+            "use_go_for_resume", "Send resume text to OpenCode Go using your subscription during onboarding?", False
+        ):
+            return None
         from .llm import build_client
 
-        client = build_client(load_settings(str(self.env_path)))
+        client = build_client(settings)
         if not client.available():
             self.say("No model backend is available: the resume will not be read for you, so the "
                      "questions below start empty.")

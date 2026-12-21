@@ -6,16 +6,17 @@ from pathlib import Path
 
 import pytest
 import yaml
+from dotenv import dotenv_values
 
 from common import answers as answers_module
-from common import onboard, persona, resume
+from common import go_credentials, onboard, persona, resume
 from common.config import load_settings
 
 REPO = Path(__file__).resolve().parents[2]
 
 #: The keys onboarding writes to .env; write_env_value also exports them, so each test unsets them first.
 ENV_KEYS = ("NAUKRI_EMAIL", "NAUKRI_PASSWORD", "PLATFORMS", "LLM_BACKEND", "ANTHROPIC_API_KEY", "PROFILE_PATH",
-            "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY",
+            "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "OPENCODE_GO_MODEL", "OPENCODE_GO_API_KEY",
             "RESUME_PATH", "TAILOR_RESUME", "LINKEDIN_TOPICS", "MORROW_USER_DIR", "MORROW_DATABASE_DIR")
 
 RESUME_TXT = """Asha Rao
@@ -263,3 +264,36 @@ def test_another_model_is_named_with_its_server_and_a_blank_key_stays_blank(home
     settings = load_settings(str(home / ".env"))
     assert settings.llm_backend == "openai" and settings.llm_model == "gemma4:12b-it-qat"
     assert settings.llm_base_url == "http://localhost:11434/v1" and settings.llm_api_key == ""
+
+
+def test_go_onboarding_keeps_keys_separate_and_does_not_use_subscription_by_default(home, capsys):
+    env = home / '.env'
+    env.write_text('LLM_BACKEND=openai\nLLM_MODEL=endpoint-model\nLLM_API_KEY=endpoint-key\n')
+    key = "test's # key"
+    prompt = onboard.Prompter({'llm_backend': 'opencode-go'}, ask=lambda _: '', secret=lambda _: key)
+    run = onboard.Onboarding(root=home, user_dir=home / 'user', env_path=env, prompter=prompt)
+    run.environment()
+    run.prompter = onboard.Prompter(ask=lambda _: '', secret=lambda _: pytest.fail('asked again for a saved key'))
+    run.environment()
+    values = dotenv_values(env)
+    assert values['OPENCODE_GO_API_KEY'] == key and values['LLM_API_KEY'] == 'endpoint-key'
+    assert values['LLM_MODEL'] == 'endpoint-model' and 'OPENCODE_GO_MODEL' not in values
+    assert values['LLM_BACKEND'] == 'opencode-go' and env.stat().st_mode & 0o777 == 0o600
+    assert run._client() is None
+    assert key not in capsys.readouterr().out
+
+
+def test_terminal_rotates_complete_go_key_bindings(home: Path) -> None:
+    env = home / '.env'
+    neighbor = 'LLM_API_KEY="keep\r\nLLM_BACKEND=literal text"  # untouched\r\n'
+    env.write_bytes(('OPENCODE_GO_API_KEY="old-head\nPLATFORMS=old-tail"\n' + neighbor
+                     + "export 'OPENCODE_GO_API_KEY'=old-duplicate\n").encode())
+    prompt = onboard.Prompter({'llm_backend': 'opencode-go', 'opencode_go_api_key': 'synthetic-new'}, yes=True)
+
+    onboard.Onboarding(root=home, user_dir=home / 'user', prompter=prompt).environment()
+
+    saved = env.read_bytes().decode()
+    editable = go_credentials.masked(saved)
+    assert 'old-' not in saved and 'old-' not in editable and 'synthetic-new' not in editable
+    assert neighbor in saved and dotenv_values(env)['OPENCODE_GO_API_KEY'] == 'synthetic-new'
+    assert env.stat().st_mode & 0o777 == 0o600
