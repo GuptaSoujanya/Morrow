@@ -14,6 +14,7 @@ import argparse
 from dataclasses import replace
 import logging
 import math
+import os
 import random
 import time
 from typing import Callable
@@ -25,6 +26,8 @@ from .models import JobPosting, LLMBackend, Profile, Settings
 _FILLER = ("The team builds reliable data services in Python and SQL, reviews every change "
            "and ships small improvements each week for customers across India. ")
 _LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+_SHORT_JSON = '{"ok": true}'
+_SHORT_PROMPT = 'Reply with this JSON object and nothing else: ' + _SHORT_JSON
 
 
 def _text(chars: int) -> str:
@@ -93,7 +96,7 @@ def _check_cli(settings: Settings, say: Callable[[str], None]) -> bool:
             % settings.llm_backend)
         return False
     started = time.monotonic()
-    reply = client.complete_json('Reply with this JSON object and nothing else: {"ok": true}', '{"ok": true}')
+    reply = client.complete_json(_SHORT_PROMPT, _SHORT_JSON)
     if not isinstance(reply, dict) or reply.get("ok") is not True:
         say("LLM_BACKEND=%s did not answer. Check its sign-in and usage." % settings.llm_backend
             + (" It is also given LLM_MODEL=%s: leave LLM_MODEL empty unless it names one of this backend's "
@@ -103,11 +106,44 @@ def _check_cli(settings: Settings, say: Callable[[str], None]) -> bool:
     return True
 
 
+def _check_go(settings: Settings, say: Callable[[str], None]) -> bool:
+    if os.getenv("MORROW_DAILY_CODEX") == "1":
+        say("OpenCode Go is not used in Daily Flow; run this check outside Daily Flow.")
+        return False
+    if not settings.opencode_go_api_key.strip():
+        say("OpenCode Go needs OPENCODE_GO_API_KEY; set it to your OpenCode Go subscription key.")
+        return False
+
+    from .opencode_go import OpenCodeGoClient
+
+    model_advice = "Set OPENCODE_GO_MODEL to a supported Go model or leave it empty to use the default."
+    client = OpenCodeGoClient(settings)
+    started = time.monotonic()
+    try:
+        reply = llm._extract_json(client.complete_text(_SHORT_PROMPT))
+    except llm.LLMRequestError as error:
+        if error.status in (401, 403):
+            advice = "Check OPENCODE_GO_API_KEY and confirm your OpenCode Go subscription is active."
+        elif error.quota:
+            advice = "Check your OpenCode Go usage limits and retry when they reset."
+        else:
+            advice = f"Check the OpenCode Go service and try again. {model_advice}"
+        say(f"OpenCode Go check failed: {error}\n{advice}")
+        return False
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        say(f"OpenCode Go did not return the requested JSON. {model_advice}")
+        return False
+    say("OpenCode Go answered in %.1f s." % (time.monotonic() - started))
+    return True
+
+
 def check(settings: Settings, say: Callable[[str], None] = print) -> bool:
     """True when the model answered; say() gets each step and, on a failure, what to change."""
     if settings.llm_backend == LLMBackend.NONE:
         say("LLM_BACKEND=none: Morrow uses no model, so there is nothing to check.")
         return True
+    if settings.llm_backend == LLMBackend.OPENCODE_GO:
+        return _check_go(settings, say)
     if settings.llm_backend != LLMBackend.OPENAI:
         return _check_cli(settings, say)
     if not settings.llm_model:
@@ -121,7 +157,7 @@ def check(settings: Settings, say: Callable[[str], None] = print) -> bool:
     say("1/2 A short request (the first one also loads the model) ...")
     started = time.monotonic()
     try:
-        reply = llm._extract_json(client.complete_text('Reply with this JSON object and nothing else: {"ok": true}'))
+        reply = llm._extract_json(client.complete_text(_SHORT_PROMPT))
     except llm.LLMRequestError as error:
         say("    Failed: %s\n    %s" % (error, _advice(error, settings)))
         return False

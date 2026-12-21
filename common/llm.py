@@ -594,6 +594,12 @@ def build_client(settings: Settings) -> LLMClient:
             return openai_client
         return NullClient()
 
+    if settings.llm_backend == LLMBackend.OPENCODE_GO:
+        from .opencode_go import OpenCodeGoClient
+
+        go_client = OpenCodeGoClient(settings)
+        return go_client if go_client.available() else NullClient()
+
     if settings.llm_backend == LLMBackend.ANTHROPIC:
         anthropic_client = AnthropicClient(settings)
         if anthropic_client.available():
