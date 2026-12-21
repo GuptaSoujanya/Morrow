@@ -1336,8 +1336,11 @@ def _leave_popup(driver: Any, popup: Optional[str], main: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _resolve(answer_engine: Any, question: str, options: Optional[List[str]]) -> Optional[str]:
-    resolution = answer_engine.resolve(question, options=options, field_type="text" if options is None else "select")
+def _resolve(
+    answer_engine: Any, question: str, options: Optional[List[str]], *, numeric_field: bool = False,
+) -> Optional[str]:
+    field_type = "number" if numeric_field else "text" if options is None else "select"
+    resolution = answer_engine.resolve(question, options=options, field_type=field_type)
     if resolution.abstained or resolution.answer is None or not resolution.answer.text:
         return None
     return resolution.answer.text
@@ -1711,22 +1714,29 @@ def fill_form(
             continue
         options = real_options(combobox_options(driver, item.element) if item.is_combobox else item.options)
         check()
-        if (item.kind == "select" or item.is_combobox) and detect_ats(_current_url(driver)) == "ycombinator":
+        choice_field = item.kind == "select" or item.is_combobox
+        numeric_field = item.kind == "number"
+        requires_verified = getattr(answer_engine, "requires_verified_tenure", None)
+        strict_tenure = callable(requires_verified) and requires_verified(label, numeric_field=numeric_field)
+        if not strict_tenure and choice_field and detect_ats(_current_url(driver)) == "ycombinator":
             phone_option = _yc_phone_option(profile, options)
             if phone_option is not None:
                 _fill_choice(driver, item, phone_option, options, answer_engine, outcome)
                 continue
-        if _EEO.search(label):
+        if not strict_tenure and _EEO.search(label):
             chosen = decline_option(options) if options else None
             if chosen is not None and _choose(driver, item, chosen):
                 outcome.filled.append(label)
                 continue
             # This form has no "prefer not to say", so the answer you wrote yourself
             # is better than a required box left empty; falls through to the usual path.
-        key = classify_label(label)
-        value = values.get(key or "", "")
         wanted = item.required or insist
-        if not value and item.kind == "textarea":
+        key = None if strict_tenure else classify_label(label)
+        value = values.get(key or "", "")
+        if strict_tenure:
+            value = _resolve(answer_engine, label, options if choice_field else options or None,
+                             numeric_field=numeric_field) or ""
+        elif not value and item.kind == "textarea":
             # Hirist asks for CTC, notice and years in a textarea: a fact first, prose only when no fact answers.
             if _FACT_QUESTION.search(label):
                 value = _resolve(answer_engine, label, options or None) or ""
@@ -1748,7 +1758,8 @@ def fill_form(
         check()
         if item.kind == "select" or (item.is_combobox and options):
             _fill_choice(driver, item, value, options, answer_engine, outcome)
-        elif item.kind in _TEXT_KINDS and item.kind != "textarea" and _PLACE.search(" ".join((label, item.name))):
+        elif (not strict_tenure and item.kind in _TEXT_KINDS and item.kind != "textarea"
+              and _PLACE.search(" ".join((label, item.name)))):
             _fill_place(driver, item, value, values.get("country", ""), outcome)
         else:
             _fill_text(driver, item, value, outcome)
