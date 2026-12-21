@@ -890,15 +890,22 @@ def run_board(
 ) -> RunSummary:
     """Collect, rank and apply on one board; `restart` opens a new browser when the old one closed."""
     from common import answers as answers_module
+    from common import discovery, native_pass
+    from common.candidate_history import CandidateHistory, NativeBudgetUnavailable, budget_open, record_collection
     from common import ledger as ledger_module
     from naukri_bot import ranking
-    from naukri_bot.cli import _pause_between_applications, _summary_record, derive_keywords
+    from naukri_bot.cli import _pause_between_applications, _progress_publisher, _summary_record, derive_keywords
 
+    pass_info = native_pass.current()
+    if pass_info is not None:
+        settings = replace(settings, native_board_only=True, external_apply=False, browser_agent=False)
     dry_run = dry_run or settings.dry_run
     run_settings = replace(settings, target_applications=limit, dry_run=dry_run)
-    summary = RunSummary()
+    summary = RunSummary(board=board.name)
     run_id = ledger.start_run()
+    publish = _progress_publisher(ledger, run_id, summary, run_settings)
     collection_failed = False
+    budget_failed = False
     try:
         if limit is not None and limit <= 0:
             logger.info("%s: application budget %d; skipping applications and pending follow-ups", board.label, limit)
@@ -925,41 +932,41 @@ def run_board(
                 return summary
         try:
             keywords = derive_keywords(profile, settings)
+            if pass_info is not None:
+                keywords = discovery.search_order(keywords, board.name, pass_info.day, pass_info.top_up)
             jobs = collect(driver, board, keywords, settings.max_candidates,
                            settings.pages_per_keyword, profile.preferred_locations)
         except InvalidSessionIdException as exc:
             collection_failed = True
             raise CandidateCollectionSessionLost() from exc
-        summary.collected = len(jobs)
-        for job in jobs:
-            ledger.record_seen(job)
+        fresh = record_collection(ledger, jobs, summary)
+        publish("collected")
         jobs, summary.own_company = guardrails.drop_own_company(jobs, profile, source=board.label)
         jobs, summary.too_old = ranking.drop_stale_candidates(jobs, settings, source=board.label)
-        ranked = ranking.rank(profile, jobs, client, settings, source=board.label)
-        summary.ranked = len(ranked)
-        summary.not_ranked = len(jobs) - len(ranked)
-        for scored in ranked:
-            ledger.record_seen(scored.job, scored.score, scored.gaps)
-            if ledger.has_applied(scored.job.job_id):
-                summary.already_applied += 1
-            elif scored.score < settings.min_score:
-                summary.below_score += 1
-        if not _llm_ranking_covered(ranked, settings, client, dry_run, board):
+        facts = answers_module.facts_fingerprint(profile, settings)
+        history = CandidateHistory(ledger, facts, settings.max_per_company, summary)
+        jobs = history.actionable(jobs)
+        if pass_info is not None:
+            jobs.sort(key=lambda job: job.job_id not in fresh)
+        publish("filtered")
+        ranked = ranking.rank(profile, jobs, client, settings, source=board.label) if jobs else []
+        ranked = history.record_ranked(jobs, ranked, settings.min_score)
+        if ranked and not _llm_ranking_covered(ranked, settings, client, dry_run, board):
             summary.ranking_coverage_blocked = True
+            publish("selected")
             return summary
         selected = ranking.select_for_application(ranked, run_settings, ledger.has_applied, source=board.label)
-        facts = answers_module.facts_fingerprint(profile, settings)
-        held = ledger.waiting_on_you(facts) | ledger.sent_unconfirmed()
-        summary.held_back = sum(1 for scored in selected if scored.job.job_id in held)
-        selected = [scored for scored in selected if scored.job.job_id not in held]
+        if pass_info is not None:
+            selected.sort(key=lambda scored: (-scored.score, scored.job.job_id not in fresh))
         summary.eligible = len(selected)
+        publish("selected")
         target = str(limit) if limit is not None else "all eligible jobs"
         logger.info("%s: %d collected, %d ranked, %d eligible, target: %s", board.label, summary.collected,
                     summary.ranked, summary.eligible, target)
         sent = unconfirmed = blank = 0
         per_company = ledger.open_per_company()
         for scored in selected:
-            if llm.browser_quota():
+            if llm.browser_quota() or not budget_open(pass_info, dry_run):
                 break
             if limit is not None and sent >= limit:
                 break
@@ -980,16 +987,24 @@ def run_board(
             logger.info("[%s %s %s] %s @ %s (%.0f)", board.label, progress, "previewed" if dry_run else "applied",
                         job.title, job.company or "-", scored.score)
             try:
-                result = apply_to(driver, board, job, profile, engine, settings,
-                                  _resume_for(settings, client, job, resume_pdf, dry_run), dry_run)
+                pdf = _resume_for(settings, client, job, resume_pdf, dry_run)
+                if not history.actionable([job]):
+                    continue
+                if not budget_open(pass_info, dry_run):
+                    break
+                result = apply_to(driver, board, job, profile, engine, settings, pdf, dry_run)
             except TimeoutException:
                 # One posting whose page stops answering costs that posting, not the board.
                 if not browser_alive(driver):
                     raise
                 result = _result(job, ApplyStatus.ERROR, "the job page stopped answering")
             logger.info("      -> %s (%s)", result.status, result.detail[:250])
+            if pass_info is not None and dry_run:
+                sent += 1
+                continue
             if result.status == ApplyStatus.OWN_COMPANY:
                 _count(summary, result)
+                publish("applying")
                 continue
             summary.attempted += 1
             if result.status == DRY_RUN:
@@ -997,6 +1012,9 @@ def run_board(
                 continue
             ledger.record_attempt(result, title=job.title, company=job.company, facts=facts)
             _count(summary, result)
+            if result.status == ApplyStatus.SESSION_EXPIRED:
+                summary.login_required = True
+            publish("applying")
             if result.status in ledger_module.OPEN_STATUSES and company_key:
                 per_company[company_key] = per_company.get(company_key, 0) + 1
             blank = blank + 1 if _page_stalled(result) else 0
@@ -1014,7 +1032,6 @@ def run_board(
                 _pause_between_applications(settings)
             if result.status == ApplyStatus.SESSION_EXPIRED:
                 logger.error("%s signed out mid-run; stopping.", board.label)
-                summary.login_required = True
                 break
             if llm.out_of_quota():
                 logger.error("%s: the model is out of quota (%s); pausing this lane instead of trying every job.",
@@ -1026,11 +1043,15 @@ def run_board(
                     logger.error("%s: %d applications went through without the board showing Applied; stopping so "
                                  "the bot does not apply blind. Check them on %s.", board.label, unconfirmed, board.home)
                     break
+    except NativeBudgetUnavailable:
+        budget_failed = True
+        raise
     finally:
         record = _summary_record(summary, run_settings)
-        record["board"] = board.name
         if collection_failed:
             record["failed_stage"] = "candidate_collection"
+        if budget_failed:
+            record["failed_stage"] = "native_budget"
         ledger.finish_run(run_id, record)
     return summary
 
@@ -1040,7 +1061,9 @@ def _count(summary: RunSummary, result: ApplyResult) -> None:
         summary.applied += 1
     elif result.status == ApplyStatus.ALREADY_APPLIED:
         summary.skipped_already_applied += 1
-    elif result.status in (ApplyStatus.EXTERNAL_SKIPPED, ApplyStatus.EXTERNAL_MANUAL):
+    elif result.status == ApplyStatus.EXTERNAL_SKIPPED:
+        summary.skipped_external += 1
+    elif result.status == ApplyStatus.EXTERNAL_MANUAL:
         summary.external_manual += 1
     elif result.status == ApplyStatus.ABSTAINED:
         summary.skipped_abstained += 1
@@ -1243,6 +1266,7 @@ def main(
     from common import browser, browser_lanes, config, ledger as ledger_module, llm, profile as profile_module, report
     from common import resume as resume_module
     from common.answers import AnswerEngine
+    from common.candidate_history import NativeBudgetUnavailable
     from common.run import (EXIT_CONFIG, EXIT_FAILED, EXIT_LOGIN, EXIT_OK, EXIT_QUOTA, configure_logging, keep_log,
                             outside_run_window)
 
@@ -1342,6 +1366,9 @@ def main(
                     drivers[-1].quit()
                 except WebDriverException:
                     pass
+    except NativeBudgetUnavailable as exc:
+        logger.exception("%s", exc)
+        return EXIT_FAILED
     finally:
         ledger.close()
     for label, summary in totals.items():
