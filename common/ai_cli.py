@@ -13,10 +13,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from threading import Event
 import time
 from typing import List, Optional
 
 from . import codex_cli, os_compat
+from .models import LLMBackend, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CLAUDE_LOGIN = re.compile(
     r"^(?:Error: )?(?:Not logged in|Login expired)[ ·.]+Please run /login\.?[ \t]*$", re.M | re.I,
 )
+_GO_WEB_ERROR = 'OpenCode Go is text-only; web research needs a research CLI (codex, claude or kiro-cli).'
 # Installed by the pipeline CLI so its worker threads share a stop request.
 # Dashboard preparation supplies its own event instead.
 shutdown_event = None
@@ -48,12 +51,32 @@ class ClaudeSignInError(AIError):
 
 
 def chosen_cli(wanted: Optional[str] = None, web: bool = True) -> str:
-    """The assistant to use: the one asked for, else claude, else kiro-cli.
+    """Report readiness from the process environment without loading workspace settings."""
+    wanted = _requested_cli(wanted, web)
+    if wanted == LLMBackend.OPENCODE_GO:
+        return wanted if not web and _go_key_present() else ""
+    return _available_cli(wanted, web)
 
-    With web=False the OpenAI-compatible model (LLM_BACKEND=openai) also counts: asked for
-    as "openai", or when neither CLI is installed.
-    """
-    wanted = (wanted or os.getenv("PIPELINE_AI_CLI") or "").strip().lower()
+
+def _requested_cli(wanted: str | None, web: bool, settings: Settings | None = None) -> str:
+    explicit = (wanted or "").strip().lower()
+    requested = (wanted or os.getenv("PIPELINE_AI_CLI") or "").strip().lower()
+    if not web and (requested == LLMBackend.OPENCODE_GO or (not explicit and _configured_go(settings))):
+        return "codex" if os.getenv("MORROW_DAILY_CODEX") == "1" else LLMBackend.OPENCODE_GO
+    return requested
+
+
+def _configured_go(settings: Settings | None) -> bool:
+    backend = settings.llm_backend if settings is not None else os.getenv("LLM_BACKEND", "")
+    return backend.strip().lower() == LLMBackend.OPENCODE_GO
+
+
+def _go_key_present(settings: Settings | None = None) -> bool:
+    key = settings.opencode_go_api_key if settings is not None else os.getenv("OPENCODE_GO_API_KEY", "")
+    return bool(key.strip())
+
+
+def _available_cli(wanted: str, web: bool) -> str:
     if wanted == "codex":
         return "codex" if shutil.which("codex") else ""
     if wanted == "both":
@@ -111,29 +134,39 @@ def command_for(cli: str, prompt: str, web: bool = True) -> List[str]:
 
 
 def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web: bool = True, cancel_event=None,
-        settings=None) -> str:
+        settings: Optional[Settings] = None) -> str:
     """The assistant's answer as plain text; AIError when there is none or it failed.
 
-    settings names the OpenAI-compatible model when the caller read .env itself; otherwise
-    it is loaded from .env.
+    Pass settings to use API configuration loaded by the caller rather than from .env.
     """
     if cancel_event is None:
         cancel_event = shutdown_event
     if cancel_event is not None and cancel_event.is_set():
         raise AIError('AI preparation was cancelled')
-    # An explicit API request can carry its model settings outside the environment.
-    chosen = cli if cli == 'openai' and not web else chosen_cli(cli, web=web)
+    requested = _requested_cli(cli, web, settings)
+    if requested == LLMBackend.OPENCODE_GO:
+        if web:
+            raise AIError(_GO_WEB_ERROR)
+        chosen = requested
+    elif not web and (cli or "").strip().lower() == LLMBackend.OPENAI:
+        chosen = LLMBackend.OPENAI
+    elif settings is not None and requested != _requested_cli(cli, web):
+        chosen = _available_cli(requested, web)
+    else:
+        chosen = chosen_cli(cli, web=web)
     if not chosen:
-        if (cli or os.getenv('PIPELINE_AI_CLI', '')).strip().lower() == 'codex':
+        if requested == 'codex':
             raise AIError('Codex CLI (codex) was not found on PATH.')
         if web:
+            if _configured_go(settings):
+                raise AIError(_GO_WEB_ERROR)
             raise AIError("this step searches the web, which needs a research CLI (codex, claude or kiro-cli) "
                           "on PATH; the LLM_BACKEND=openai model has no web tools")
         raise AIError("no AI assistant: install Claude Code or Kiro CLI, or set LLM_BACKEND=openai and LLM_MODEL "
                       "(or PIPELINE_AI_CLI names a missing one)")
     logger.info("Asking %s (this can take a few minutes)...", chosen)
-    if chosen == 'openai':
-        return _ask_api(prompt, timeout_s, settings, cancel_event)
+    if chosen in (LLMBackend.OPENAI, LLMBackend.OPENCODE_GO):
+        return _ask_api(prompt, timeout_s, settings, cancel_event, chosen)
     with ExitStack() as resources:
         answer_file = None
         cmd = command_for(chosen, prompt, web)
@@ -190,15 +223,24 @@ def ask(prompt: str, cli: Optional[str] = None, timeout_s: int = TIMEOUT_S, web:
     return out
 
 
-def _ask_api(prompt, timeout_s, settings, cancel_event) -> str:
+def _ask_api(prompt: str, timeout_s: int, settings: Optional[Settings], cancel_event: Optional[Event],
+             backend: str) -> str:
     from .config import load_settings
     from .llm import LLMRequestError, OpenAICompatibleClient
 
     settings = settings or load_settings()
     # LLM_TIMEOUT_S is set for a slow local model; never wait less than that.
-    client = OpenAICompatibleClient(replace(settings, llm_timeout_s=max(timeout_s, settings.llm_timeout_s)))
-    if not client.available():
-        raise AIError("LLM_BACKEND=openai needs LLM_MODEL in .env")
+    settings = replace(settings, llm_timeout_s=max(timeout_s, settings.llm_timeout_s))
+    if backend == LLMBackend.OPENCODE_GO:
+        if not _go_key_present(settings):
+            raise AIError('OpenCode Go needs OPENCODE_GO_API_KEY; set it to your OpenCode Go subscription key.')
+        from .opencode_go import OpenCodeGoClient
+
+        client = OpenCodeGoClient(replace(settings, llm_backend=backend))
+    else:
+        client = OpenAICompatibleClient(settings)
+        if not client.available():
+            raise AIError("LLM_BACKEND=openai needs LLM_MODEL in .env")
     try:
         answer = client.complete_text(prompt)
     except LLMRequestError as exc:
