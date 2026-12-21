@@ -2158,6 +2158,10 @@ class _PageBrain:
         return self.responses.pop(0) if self.responses else None
 
 
+class _NoPageDecisions(_PageBrain):
+    allows_page_decisions = False
+
+
 class _BrainEngine(_Engine):
     def __init__(self, client):
         super().__init__()
@@ -2313,6 +2317,20 @@ def test_without_the_brain_the_old_message_stands(tmp_path):
     result = ext.apply_here(_shooting(page), JOB, PROFILE, _BrainEngine(_PageBrain()), _settings(judge_answers=False), None, dry_run=False)
 
     assert result.detail == "no application form found on %s (controls: Benefits)" % GREENHOUSE
+
+
+def test_page_decision_opt_out_keeps_navigation_manual(tmp_path: Path) -> None:
+    role = _Button("LangChain Engineer")
+    browser = _shooting(_Page("https://employer.test/careers", buttons=[role], body="Open roles"))
+    brain = _NoPageDecisions({"action": "click", "control": 1, "reason": "the listed role"})
+
+    result = ext.apply_here(browser, JOB, PROFILE, _BrainEngine(brain),
+                            _settings(judge_answers=True, screenshot_dir=str(tmp_path)), None, dry_run=True)
+
+    assert browser.shots == []
+    assert brain.calls == []
+    assert role.clicks == 0
+    assert result.status == ApplyStatus.EXTERNAL_MANUAL
 
 
 @pytest.mark.parametrize(
@@ -2656,6 +2674,22 @@ def test_an_unfamiliar_confirmation_counts_only_when_the_brain_quotes_it_from_th
     assert len(brain.calls) == 1 and brain.calls[0][1] is not None
     if status == ApplyStatus.APPLIED_EXTERNAL:
         assert result.detail == "the site says (read by the page brain): Thanks! Your CV is with our hiring lead."
+
+
+def test_page_decision_opt_out_leaves_unfamiliar_confirmation_uncertain(tmp_path: Path) -> None:
+    receipt = "Thanks! Your CV is with our hiring lead."
+    page = _quiet_submit_page(receipt)
+    browser = _shooting(page)
+    brain = _NoPageDecisions({"submitted": True, "quote": receipt})
+
+    result = ext.apply_here(browser, JOB, PROFILE, _BrainEngine(brain),
+                            _settings(judge_answers=True, screenshot_dir=str(tmp_path)), _resume(tmp_path), dry_run=False)
+
+    assert browser.shots == []
+    assert brain.calls == []
+    assert page.buttons[0].clicks == 1
+    assert result.status == ApplyStatus.ERROR
+    assert result.detail.startswith("Submit was clicked but no confirmation")
 
 
 def test_an_error_after_submit_is_never_sent_to_the_brain(tmp_path):

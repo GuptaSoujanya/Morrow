@@ -1119,6 +1119,15 @@ def application_fields(fields: List[Field]) -> List[Field]:
     return []
 
 
+def _can_use_page_brain(settings: Settings, client: LLMClient | None) -> bool:
+    return (
+        settings.judge_answers
+        and client is not None
+        and bool(getattr(client, "allows_page_decisions", True))
+        and client.available()
+    )
+
+
 def find_form_with_help(
     driver: Any, job: JobPosting, settings: Settings, answer_engine: Any
 ) -> Tuple[List[Field], str]:
@@ -1140,7 +1149,7 @@ def find_form_with_help(
             return [], "the posting is gone: %s" % gone
         if out_of_quota():
             return [], "waiting for the model: %s" % out_of_quota()
-        if not settings.judge_answers or client is None or not client.available():
+        if not _can_use_page_brain(settings, client):
             return [], ""
         controls = [(control, _control_text(control)) for control in _visible_controls(driver)]
         controls = [(control, label) for control, label in controls if label]
@@ -2306,7 +2315,7 @@ def _submit_refused(driver: Any, said: str, submitted_fields: Sequence[Field]) -
 def _confirmed_by_brain(driver: Any, job: JobPosting, settings: Settings, answer_engine: Any) -> str:
     """After a Submit with no confirmation it knows, let the page brain read the page; "" when it cannot tell."""
     client = getattr(answer_engine, "client", None)
-    if not settings.judge_answers or client is None or not client.available():
+    if not _can_use_page_brain(settings, client):
         return ""
     text = _page_text(driver)
     _require_no_human_check(driver, discover_fields(driver))
