@@ -249,53 +249,50 @@ def read_cards(driver: Any, board: Board) -> List[JobPosting]:
 
 def collect(driver: Any, board: Board, keywords: List[str], limit: int, pages: int = 1,
             locations: Sequence[str] = ()) -> List[JobPosting]:
-    """Job cards from the board's own feed, then up to `pages` search pages per keyword; first sighting wins.
+    """Mix the board's feed and keyword results without paging a full pool."""
+    from collections.abc import Iterable
+    from common.discovery import CandidateMix
 
-    A keyword stops early at a page that adds nothing new: the board ran out of results.
-    Pages come from numbered addresses (search_page) or from clicking the board's Next
-    control (next_script); boards with a city in the search address are also searched
-    once per preferred location.
-    """
-    found: Dict[str, JobPosting] = {}
-    sources = [((url,), "feed") for url in board.feeds]
-    if board.search:
-        depth = max(pages, 1) if board.search_page else 1
-        for keyword in keywords:
-            sources.append((tuple(search_url(board, keyword, n) for n in range(1, depth + 1)), "search:%s" % keyword))
-            if board.search_in_city:
-                sources += [(tuple(search_url(board, keyword, n, city) for n in range(1, depth + 1)),
-                             "search:%s in %s" % (keyword, city)) for city in locations]
-    for urls, source in sources:
+    mix = CandidateMix(limit)
+    depth = max(pages, 1) if board.search_page else 1
+
+    def visit(urls: Iterable[str], source: str) -> None:
         number = 0
         for number, url in enumerate(urls, 1):
-            if len(found) >= limit:
-                return list(found.values())[:limit]
             if not safe_get(driver, url):
                 logger.info("%s: could not open %s", board.label, url)
-                number = 0
-                break
+                return
             time.sleep(PAGE_WAIT_S)
-            if not _take(driver, board, found, source, number):
-                number = 0
-                break
-        while number and board.next_script and number < max(pages, 1) and len(found) < limit:
+            if not _take(driver, board, mix.add, source, number) or mix.full:
+                return
+        while number and board.next_script and number < pages:
             if not _click_next(driver, board):
-                break
+                return
             number += 1
             time.sleep(PAGE_WAIT_S)
-            if not _take(driver, board, found, source, number):
+            if not _take(driver, board, mix.add, source, number) or mix.full:
+                return
+
+    for keyword in mix.groups(keywords if board.search else []):
+        if keyword is None:
+            for url in board.feeds:
+                if mix.full:
+                    break
+                visit((url,), "feed")
+            continue
+        visit((search_url(board, keyword, n) for n in range(1, depth + 1)), "search:%s" % keyword)
+        for city in locations if board.search_in_city else ():
+            if mix.full:
                 break
-    return list(found.values())[:limit]
+            visit((search_url(board, keyword, n, city) for n in range(1, depth + 1)),
+                  "search:%s in %s" % (keyword, city))
+    return mix.results()
 
 
-def _take(driver: Any, board: Board, found: Dict[str, JobPosting], source: str, number: int) -> int:
+def _take(driver: Any, board: Board, add: Callable[[JobPosting], bool], source: str, number: int) -> int:
     _scroll(driver)
     jobs = read_cards(driver, board)
-    fresh = 0
-    for job in jobs:
-        if job.job_id not in found:
-            found[job.job_id] = replace(job, source="%s:%s" % (board.name, source))
-            fresh += 1
+    fresh = sum(add(replace(job, source="%s:%s" % (board.name, source))) for job in jobs)
     shown = source if number == 1 else "%s page %d" % (source, number)
     logger.info("%s: %s gave %d jobs (%d new)", board.label, shown, len(jobs), fresh)
     return fresh

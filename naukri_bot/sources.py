@@ -467,42 +467,33 @@ def collect_candidates(
     driver, settings: Settings, keywords: List[str], location: str = ""
 ) -> List[JobPosting]:
     """Collect and first-seen deduplicate recommended and search candidates."""
-    result: List[JobPosting] = []
-    seen = set()
+    from common.discovery import CandidateMix
+
+    mix = CandidateMix(settings.max_candidates)
     breakdown: Dict[str, int] = {}
-
-    def add_unique(jobs: List[JobPosting], source: str) -> None:
-        breakdown.setdefault(source, 0)
-        for job in jobs:
-            if len(result) >= settings.max_candidates:
-                return
-            if job.job_id in seen:
-                continue
-            seen.add(job.job_id)
-            result.append(job)
-            breakdown[job.source] = breakdown.get(job.source, 0) + 1
-
-    for tab_id in RECOMMENDED_TABS:
-        if len(result) >= settings.max_candidates:
-            break
-        add_unique(
-            collect_from_recommended(driver, tab_id=tab_id),
-            "recommended:%s" % tab_id,
-        )
     consecutive_empty = 0
-    for keyword in keywords:
-        if len(result) >= settings.max_candidates:
-            break
-        search_source = "search:%s" % keyword
+    for keyword in mix.groups(keywords if settings.pages_per_keyword > 0 else []):
+        if keyword is None:
+            for tab_id in RECOMMENDED_TABS:
+                if mix.full:
+                    break
+                breakdown.setdefault("recommended:%s" % tab_id, 0)
+                for job in collect_from_recommended(driver, tab_id=tab_id):
+                    mix.add(job)
+            continue
+        if 0 < settings.max_empty_searches <= consecutive_empty:
+            continue
+        breakdown.setdefault("search:%s" % keyword, 0)
         found = collect_from_search(
             driver,
             keyword,
             location=location,
-            pages=settings.pages_per_keyword,
+            pages=1 if mix.full else settings.pages_per_keyword,
             sort_by_date=True,
             experience=settings.search_experience_years,
         )
-        add_unique(found, search_source)
+        for job in found:
+            mix.add(job)
 
         # A search that returns nothing waits the full render timeout first, so
         # when the search page itself is failing every keyword costs that timeout
@@ -520,10 +511,12 @@ def collect_candidates(
                 "every keyword genuinely having no matches. Continuing with the "
                 "%d candidates already collected.",
                 consecutive_empty,
-                len(result),
+                len(mix.results()),
             )
-            break
 
+    result = mix.results()
+    for job in result:
+        breakdown[job.source] = breakdown.get(job.source, 0) + 1
     for source, count in breakdown.items():
         logger.info("Candidate source %s contributed %d unique jobs", source, count)
     return result
