@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from . import llm
-from . import answer_learning
+from . import answer_learning, experience
 from .answer_similarity import is_job_dependent
 from .llm import LLMClient
 from .shared_files import atomic_write_text, locked_file
@@ -299,6 +299,11 @@ class AnswerBook:
         answer = self._lookup(question, options, multi)
         return None if answer is None or _is_per_job(answer) else answer
 
+    def exact_manual_tenure_answers(self, question: str) -> set[str]:
+        key = experience.question_key(question)
+        return {answer for questions, answer in self.source_entries
+                if any(experience.question_key(entry) == key for entry in questions)}
+
     def per_job(self, question: str) -> bool:
         """Whether the user asked for this one to be written fresh for every posting."""
         answer = self._lookup(question)
@@ -570,77 +575,6 @@ def _same_place(place: str, home: str) -> bool:
         return any(word in actual for word in _place_words(" ".join(_NCR_CITIES)))
     return False
 
-_SKILL_YEARS_RE = re.compile(
-    r"(how many years|years of (experience|exp)\b|relevant experience"
-    r"|experience in years|yrs of (experience|exp)\b)"
-)
-#: The technology a years-of-experience question asks about: "...experience in X?", "...with X".
-#: The lookbehind keeps "hands-on" from reading as the preposition "on".
-_SKILL_SUBJECT_RE = re.compile(r"(?<![\w-])(?:in|with|on|using)\s+(?P<subject>[^?]+?)\s*(?:\?|\.|$)")
-#: Words a question wraps a skill in that no skills list repeats ("Microservices Architecture",
-#: "hands-on experience in", "the health care domain").
-_SKILL_FILLER = frozenset((
-    "a", "an", "the", "any", "in", "of", "for", "with", "using", "hands-on", "hands", "on", "relevant",
-    "experience", "exp", "years", "year", "yrs", "skills", "skill", "architecture", "engineer", "engineering",
-    "development", "developer", "domain", "framework", "frameworks", "technology", "technologies", "tool",
-    "tools", "stack", "programming", "language", "languages", "integration", "integrations",
-))
-#: Recruiters name a skill one way and a resume another: a question about "Generative AI" or "LLM"
-#: is answered by an "LLM evaluation" line, "AWS" by "AWS Bedrock", "Agent to Agent" by
-#: "multi-agent orchestration". Keys are the question's words; values are what to look for in the
-#: skills list. One-directional on purpose: "machine learning" does not reach LLM work.
-_GENERATIVE = ("generative ai", "gen ai", "genai", "llm", "llms", "large language model", "large language models")
-_AI = ("artificial intelligence", "ai", "aiml", "machine learning", "ml", "llm", "nlp")
-_AGENT = ("agent to agent", "a2a", "agentic ai", "ai agents", "agents", "agent", "multi-agent", "multi agent")
-_SKILL_EQUIVALENTS: Dict[str, Tuple[str, ...]] = {}
-for _keys, _equivalents in (
-    (("generative ai", "gen ai", "genai", "generative artificial intelligence"), _GENERATIVE),
-    (("llm", "llms", "large language model", "large language models"), _GENERATIVE),
-    (("artificial intelligence", "ai", "aiml", "ai ml", "ai/ml"), _AI),
-    (("machine learning", "ml"), ("machine learning", "ml")),
-    (("agent to agent", "a2a", "agentic ai", "ai agents", "agents", "agent", "multi-agent", "multi agent"), _AGENT),
-    (("aws", "amazon web services"), ("aws", "amazon web services")),
-    (("react", "reactjs"), ("react", "react.js", "reactjs")),
-    (("node", "nodejs"), ("node", "node.js", "nodejs")),
-    (("next", "nextjs"), ("next", "next.js", "nextjs")),
-    (("microservice", "microservices"), ("microservice", "microservices")),
-):
-    for _key in _keys:
-        _SKILL_EQUIVALENTS[_key] = _equivalents
-
-
-def _word_in(needle: str, haystack: str) -> bool:
-    """Whole-word containment, so "ai" is not found in "training" nor "go" in "django"."""
-    return len(needle) >= 2 and re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(needle), haystack) is not None
-
-
-def _skill_subjects(normalised_question: str) -> List[str]:
-    """The skills a years question names, one per entry: "python and kubernetes" gives both.
-
-    Empty when the question names none ("Relevant experience (in years)").
-    """
-    match = _SKILL_SUBJECT_RE.search(normalised_question)
-    if not match:
-        return []
-    subject = re.sub(r"[()]", " ", re.sub(r"\(s\)", "s", match.group("subject")))
-    subjects = []
-    for part in re.split(r"\s*(?:,|&|\band\b|\bor\b|\bplus\b|\bwith\b)\s*", subject):
-        words = part.split()
-        while words and words[0] in _SKILL_FILLER:
-            words = words[1:]
-        # A phrase the alias table knows stays whole: "large language models" must not lose
-        # "language" to the filler list and come out as "large models".
-        phrase = " ".join(words)
-        known = next((form for form in (phrase, phrase[:-1] if phrase.endswith("s") else "") if form in _SKILL_EQUIVALENTS), None)
-        if known:
-            subjects.append(known)
-            continue
-        words = [word for word in words if word not in _SKILL_FILLER]
-        if words:
-            subjects.append(" ".join(words))
-    return subjects
-
-
 class AnswerEngine:
     def __init__(
         self,
@@ -730,6 +664,12 @@ class AnswerEngine:
         self._refresh_fingerprint()
         self._current_options = options
         self._cache_fingerprint = answer_learning.model_fingerprint(self.profile_fingerprint, options)
+        skill_tenure = experience.is_skill_tenure(question, field_type in ("number", "integer"))
+        if skill_tenure and self._requires_verified_tenure():
+            tenure = self._verified_tenure_answer(question, options, field_type)
+            if tenure.abstained:
+                return self._finish(question, tenure, False)
+            return self._accept(question, tenure, field_type, persist=False)
         if not options and self.book.per_job(question):
             return self._write_for_job(question, field_type)
         own = self._own_answer(question, options)
@@ -754,6 +694,22 @@ class AnswerEngine:
             if direct.abstained:
                 return self._finish(question, direct, False)
             return self._accept(question, direct, field_type, persist=True)
+
+        if not self._requires_verified_tenure():
+            if skill_tenure:
+                tenure = self._verified_tenure_answer(question, options, field_type)
+                if not tenure.abstained:
+                    return self._accept(question, tenure, field_type, persist=False)
+            legacy = experience.legacy_years(question, self.profile, self.settings)
+            if legacy is not None:
+                years, grounding = legacy
+                value = "%g" % years
+                text = value if options is None else next((matched for candidate in (
+                    value, f"{value} years", f"{value} year"
+                ) if (matched := self._exact_option(candidate, options)) is not None), None)
+                if text is not None:
+                    answer = Answer(text=text, grounded_in=grounding, source=AnswerSource.PROFILE, confidence=1.0)
+                    return self._accept(question, AnswerResolution.resolved(answer), field_type, persist=True)
 
         requested_fingerprint = self.profile_fingerprint
         # From beatwad/LinkedIn-AI-Job-Applier-Ultimate: a follow-up is read with the
@@ -804,6 +760,9 @@ class AnswerEngine:
         From beatwad/LinkedIn-AI-Job-Applier-Ultimate: "Enter a whole number between
         0 and 30" says what "30 days" should have been.
         """
+        numeric_error = bool(re.search(r"\b(?:numbers?|numeric|integer|digits?|decimal)\b", error, re.I))
+        if self.requires_verified_tenure(question, numeric_field=numeric_error):
+            return None
         resolution = llm.resolve_answer(
             self.client, self.profile, question, job_context=self.job_context,
             rejected={"answer": refused[:200], "error": error[:300]},
@@ -948,6 +907,11 @@ class AnswerEngine:
     def own_answer(self, question: str, options: Optional[List[str]] = None) -> Optional[str]:
         """The answer from user/inputs/answers.txt alone: no cache, no model, nothing recorded."""
         self._refresh_fingerprint()
+        if self.requires_verified_tenure(question):
+            manual = self.book.exact_manual_tenure_answers(question) - {""}
+            if len(manual) == 1 and not _is_per_job(text := manual.pop()):
+                return experience.render(text, options, "text")
+            return None
         resolution = self._own_answer(question, options)
         if resolution is None or resolution.answer is None:
             return None
@@ -1058,6 +1022,14 @@ class AnswerEngine:
         if not options:
             self._record_abstain(question, "no_options_rendered", options)
             return None, "no_options_rendered"
+
+        if self.requires_verified_tenure(question):
+            resolution = self._verified_tenure_answer(question, options, "multiselect")
+            if resolution.abstained or resolution.answer is None:
+                self._record_abstain(question, resolution.reason, options)
+                return None, resolution.reason
+            accepted = self._accept(question, resolution, "multiselect", persist=False)
+            return ([accepted.answer.text], "") if accepted.answer else (None, accepted.reason)
 
         own = self.book.answer_for(question, options, multi=True)
         if own is not None:
@@ -1244,7 +1216,7 @@ class AnswerEngine:
                     confidence=1.0,
                 )
             )
-        return self._skill_years_answer(normalised_question, options)
+        return None
 
     def _located_in_answer(
         self, normalised_question: str, options: Optional[List[str]]
@@ -1293,86 +1265,34 @@ class AnswerEngine:
             )
         )
 
-    def _skill_years_answer(
-        self, normalised_question: str, options: Optional[List[str]]
-    ) -> Optional[AnswerResolution]:
-        """Answer "how many years of experience in X" for any X, if configured.
+    def _requires_verified_tenure(self) -> bool:
+        return self.settings.native_board_only or os.environ.get("MORROW_DAILY_CODEX") == "1"
 
-        Reached only after the specific mappings above, so total and overall
-        experience still answer from total_experience_years. This exists because
-        the instruction cannot live in profile.yaml: resolve_answer tells the
-        model to answer only from the supplied facts and never infer, and it
-        rightly declines to claim years in a technology the resume never
-        mentions. Stating the policy as a rule makes it the user's explicit
-        choice rather than something coaxed out of the model.
-        """
-        if not _SKILL_YEARS_RE.search(normalised_question):
-            return None
-        years, grounding = self._stated_skill_years(normalised_question)
-        if years is None:
-            years = self.settings.default_skill_experience_years
-            grounding = "default_skill_experience_years"
-        if years <= 0:
-            skill = self._listed_skill(normalised_question)
-            total = self.profile.total_experience_years
-            if not (self.settings.skill_years_from_total and skill and total):
-                return None
-            years, grounding = float(total), "skills:%s + total_experience_years" % skill
+    def requires_verified_tenure(self, question: str, *, numeric_field: bool = False) -> bool:
+        return self._requires_verified_tenure() and experience.is_skill_tenure(question, numeric_field)
 
-        text = ("%g" % years)
-        if options is not None:
-            matched = None
-            for candidate in (text, "%s years" % text, "%s year" % text):
-                matched = self._exact_option(candidate, options)
-                if matched is not None:
-                    break
-            if matched is None:
-                return None  # let the LLM try to pick from the offered choices
-            text = matched
-        return AnswerResolution.resolved(
-            Answer(
-                text=text,
-                grounded_in=grounding,
-                source=AnswerSource.PROFILE,
-                confidence=1.0,
-            )
-        )
-
-    def _stated_skill_years(self, normalised_question: str) -> Tuple[Optional[float], str]:
-        """Years from profile.yaml's skill_years for the skill(s) asked about; the smallest when several."""
-        stated = self.profile.skill_years or {}
-        if not stated:
-            return None, ""
-        found = self._listed_skill(normalised_question, list(stated))
-        if not found:
-            return None, ""
-        names = found.split(" + ")
-        return min(float(stated[name]) for name in names), "skill_years:%s" % found
-
-    def _listed_skill(self, normalised_question: str, listed: Optional[List[str]] = None) -> Optional[str]:
-        """The profile skill(s) a years question is about, or None when any named skill is not listed.
-
-        Both directions count: "Python backend" holds the listed "Python", and "LLM" sits inside
-        the listed "LLM evaluation". A question naming two skills needs both listed; claiming years
-        in the one the resume lacks would be false. `listed` replaces the profile's skills list.
-        """
-        skills = [(skill, _normalise(skill)) for skill in (self.profile.skills if listed is None else listed) or []]
-        subjects = _skill_subjects(normalised_question)
-        if not subjects:
-            for skill, token in skills:
-                if _word_in(token, normalised_question):
-                    return skill
-            return None
-        found: List[str] = []
-        for subject in subjects:
-            terms = (subject,) + _SKILL_EQUIVALENTS.get(subject, ())
-            hit = next((skill for skill, token in skills for term in terms
-                        if _word_in(term, token) or _word_in(token, term)), None)
-            if hit is None:
-                return None
-            if hit not in found:
-                found.append(hit)
-        return " + ".join(found)
+    def _verified_tenure_answer(
+        self, question: str, options: Optional[List[str]], field_type: str
+    ) -> AnswerResolution:
+        manual = self.book.exact_manual_tenure_answers(question) - {""} if self._requires_verified_tenure() else set()
+        if len(manual) > 1:
+            return AnswerResolution.abstain("conflicting_manual_skill_tenure")
+        if manual:
+            value = manual.pop()
+            if _is_per_job(value):
+                return AnswerResolution.abstain("skill_tenure_requires_explicit_fact")
+            grounding, source = "user/inputs/answers.txt", AnswerSource.DATA
+        else:
+            stated = experience.verified_years(question, self.profile.skill_years)
+            if stated is None:
+                return AnswerResolution.abstain("skill_tenure_requires_explicit_fact")
+            fact, meets_threshold = stated
+            value = experience.years_text(fact.amount) if meets_threshold is None else ("Yes" if meets_threshold else "No")
+            grounding, source = fact.grounding, AnswerSource.PROFILE
+        text = experience.render(value, options, field_type)
+        if text is None:
+            return AnswerResolution.abstain("skill_tenure_does_not_fit_field")
+        return AnswerResolution.resolved(Answer(text=text, grounded_in=grounding, source=source, confidence=1.0))
 
     def _named_location_option(self) -> Optional[str]:
         options = getattr(self, "_current_options", None)
