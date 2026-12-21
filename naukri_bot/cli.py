@@ -35,6 +35,7 @@ from common.models import (
     ApplyResult,
     ApplyStatus,
     JobPosting,
+    LLMBackend,
     Profile,
     RunSummary,
     ScoredJob,
@@ -149,7 +150,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--llm-backend",
-        choices=["claude-cli", "codex-cli", "kiro-cli", "anthropic", "openai", "none"],
+        choices=[LLMBackend.CLAUDE_CLI, LLMBackend.CODEX_CLI, LLMBackend.KIRO_CLI,
+                 LLMBackend.ANTHROPIC, LLMBackend.OPENAI, LLMBackend.OPENCODE_GO, LLMBackend.NONE],
         default=None,
         help="Which LLM to use for scoring and screening answers.",
     )

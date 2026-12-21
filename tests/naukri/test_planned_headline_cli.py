@@ -93,6 +93,11 @@ def test_incompatible_flags_are_rejected_before_profile(
     planned_profile.assert_not_called()
 
 
+def test_standalone_parser_selects_opencode_go() -> None:
+    args = cli.parse_args(["--llm-backend", "opencode-go"])
+    assert cli.build_overrides(args)["llm_backend"] == "opencode-go"
+
+
 @pytest.mark.parametrize("mode", ["live", "cli-preview", "saved-preview", "ranking-outage"])
 def test_verified_headline_runs_only_native_lane_and_reports(
     saved_settings: Settings, planned_profile: Mock, monkeypatch: pytest.MonkeyPatch, mode: str,
