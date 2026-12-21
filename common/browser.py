@@ -414,7 +414,7 @@ def _origin(url: str) -> str:
     return "/".join(parts[:3]).lower() if len(parts) >= 3 else url.lower()
 
 
-def rendered_despite_timeout(driver: WebDriver, url: str) -> bool:
+def rendered_despite_timeout(driver: WebDriver, url: str, *, raise_on_session_loss: bool = False) -> bool:
     """Whether a navigation that ran out of time still left the page on the site, drawn and usable.
 
     Boards such as Hirist keep a tracker or a long poll open after the page is on screen, so the
@@ -430,18 +430,20 @@ def rendered_despite_timeout(driver: WebDriver, url: str) -> bool:
             return False
         driver.execute_script("window.stop();")
         return True
-    except WebDriverException:
+    except WebDriverException as exc:
+        if raise_on_session_loss and isinstance(exc, InvalidSessionIdException):
+            raise
         return False
 
 
-def safe_get(driver: WebDriver, url: str, attempts: int = 3) -> bool:
-    """Navigate with bounded retries and exponential jittered backoff."""
+def safe_get(driver: WebDriver, url: str, attempts: int = 3, *, raise_on_session_loss: bool = False) -> bool:
+    """Navigate with bounded retries; optionally raise immediately if the session is lost."""
     for attempt in range(attempts):
         try:
             driver.get(url)
             return True
         except TimeoutException as exc:
-            if rendered_despite_timeout(driver, url):
+            if rendered_despite_timeout(driver, url, raise_on_session_loss=raise_on_session_loss):
                 logger.warning("Navigation to %s ran out of time but the page is on screen; going on with it.", url)
                 return True
             logger.warning("Navigation to %s failed on attempt %d/%d (%s): %s", url, attempt + 1, attempts,
@@ -449,6 +451,8 @@ def safe_get(driver: WebDriver, url: str, attempts: int = 3) -> bool:
             if attempt + 1 < attempts:
                 time.sleep((2.0 ** attempt) + random.uniform(0.0, 0.75))
         except WebDriverException as exc:
+            if raise_on_session_loss and isinstance(exc, InvalidSessionIdException):
+                raise
             logger.warning(
                 "Navigation to %s failed on attempt %d/%d (%s): %s",
                 url,

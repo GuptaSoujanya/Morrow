@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import pytest
 from dataclasses import replace
+from selenium.common.exceptions import InvalidSessionIdException, TimeoutException
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -583,11 +584,78 @@ def offline_board_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Settin
     monkeypatch.setattr(report, "update_quietly", lambda settings: None)
     monkeypatch.setattr(_Driver, "quit", lambda self: None, raising=False)
     monkeypatch.setattr(browser, "create_driver", lambda settings: _Driver())
-    monkeypatch.setattr(pf, "safe_get", lambda *args: True)
+    monkeypatch.setattr(pf, "safe_get", lambda *args, **kwargs: True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "signed_out", lambda *args: False)
     monkeypatch.setattr(pf, "apply_to", lambda *args: pytest.fail("unexpected application attempt"))
     return settings
+
+
+@pytest.mark.parametrize("lost_at", ["navigation", "timeout probe", "scroll", "cards", "next"])
+def test_board_cli_fails_incomplete_collection_without_replaying_clicks(
+    offline_board_cli: Settings, monkeypatch: pytest.MonkeyPatch, lost_at: str,
+) -> None:
+    from common import browser
+    from instahyre_bot import questionnaires
+    from naukri_bot import ranking
+
+    settings = offline_board_cli
+    settings.keywords = ["AI Engineer", "Data Scientist"]
+    settings.pages_per_keyword = 2 if lost_at == "next" else 1
+    feed = INSTAHYRE.feeds[0]
+    search = pf.search_url(INSTAHYRE, settings.keywords[0])
+    commands_after_loss: list[str] = []
+    followups: list[int] = []
+    ranked: list[JobPosting] = []
+
+    class Driver(_Driver):
+        page = ""
+        closed = False
+
+        def command(self, operation: str, *, lose_session: bool = False) -> None:
+            if self.closed:
+                commands_after_loss.append(operation)
+            if self.closed or lose_session:
+                self.closed = True
+                raise InvalidSessionIdException("invalid session id")
+
+        def get(self, url: str) -> None:
+            self.command(url, lose_session=url == search and lost_at == "navigation")
+            if url == search and lost_at == "timeout probe":
+                raise TimeoutException("page load timed out")
+            self.page = url
+
+        @property
+        def current_url(self) -> str:
+            self.command("timeout probe", lose_session=True)
+            return self.page
+
+        def execute_script(self, script: str, *args: str) -> int | list[dict[str, str]]:
+            if script == INSTAHYRE.next_script:
+                self.command("next", lose_session=lost_at == "next")
+                return 0
+            if "window.scrollBy" in script:
+                self.command("scroll", lose_session=self.page == search and lost_at == "scroll")
+                return 100
+            if args:
+                self.command("cards", lose_session=self.page == search and lost_at == "cards")
+                if self.page == feed:
+                    return [{"href": "https://www.instahyre.com/job-1-ai-engineer/", "heading": "AI Engineer"}]
+            return []
+
+    monkeypatch.setattr(browser, "create_driver", lambda settings: Driver())
+    monkeypatch.setattr(pf, "safe_get", browser.safe_get)
+    monkeypatch.setattr(browser.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(questionnaires, "finish_pending", lambda *args, limit: followups.append(limit))
+    monkeypatch.setattr(ranking, "rank", lambda profile, jobs, *args, **kwargs: ranked.extend(jobs) or [])
+
+    assert pf.main(["--ignore-window", "--limit", "1"], only=INSTAHYRE, native_budget=lambda: 1) == EXIT_FAILED
+    assert commands_after_loss == []
+    assert followups == [1]
+    assert ranked == []
+    with Ledger(settings.db_path) as ledger:
+        [run] = ledger.runs_between("2000-01-01", "9999-01-01")
+    assert run["summary"]["failed_stage"] == "candidate_collection"
 
 
 def test_board_cli_reports_confirmed_sign_out_and_finishes_other_boards(
@@ -856,7 +924,7 @@ def test_search_pages_are_turned_until_one_adds_nothing(monkeypatch):
         "https://www.hirist.com/search/ai-engineer?page=3": ["a3"],
         "https://www.hirist.com/search/ai-engineer?page=4": ["a9"],
     }
-    monkeypatch.setattr(pf, "safe_get", lambda driver, url: opened.append(url) or True)
+    monkeypatch.setattr(pf, "safe_get", lambda driver, url, **kwargs: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda driver: None)
     monkeypatch.setattr(pf, "read_cards", lambda driver, board: [_job(n) for n in on_page.get(opened[-1], [])])
@@ -870,7 +938,7 @@ def test_search_pages_are_turned_until_one_adds_nothing(monkeypatch):
 
 def test_a_board_without_numbered_pages_reads_one_search_page(monkeypatch):
     opened = []
-    monkeypatch.setattr(pf, "safe_get", lambda driver, url: opened.append(url) or True)
+    monkeypatch.setattr(pf, "safe_get", lambda driver, url, **kwargs: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda driver: None)
     monkeypatch.setattr(pf, "read_cards", lambda driver, board: [_job(str(len(opened)))])
@@ -1006,7 +1074,7 @@ class _PagedDriver(_Driver):
 def test_a_board_that_turns_pages_by_clicking_reads_until_next_is_gone(monkeypatch):
     opened = []
     driver = _PagedDriver([["a1", "a2"], ["a3"], ["a4"]])
-    monkeypatch.setattr(pf, "safe_get", lambda d, url: opened.append(url) or True)
+    monkeypatch.setattr(pf, "safe_get", lambda d, url, **kwargs: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda d: None)
     monkeypatch.setattr(pf, "read_cards", lambda d, board: [_job(n) for n in d.pages[d.shown]])
@@ -1022,7 +1090,7 @@ def test_a_board_that_turns_pages_by_clicking_reads_until_next_is_gone(monkeypat
 
 def test_clicking_stops_at_the_page_limit_and_at_a_page_that_adds_nothing(monkeypatch):
     driver = _PagedDriver([["a1"], ["a2"], ["a2"], ["a9"]])
-    monkeypatch.setattr(pf, "safe_get", lambda d, url: True)
+    monkeypatch.setattr(pf, "safe_get", lambda d, url, **kwargs: True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda d: None)
     monkeypatch.setattr(pf, "read_cards", lambda d, board: [_job(n) for n in d.pages[d.shown]])
@@ -1038,7 +1106,7 @@ def test_clicking_stops_at_the_page_limit_and_at_a_page_that_adds_nothing(monkey
 
 def test_boards_with_a_city_in_the_search_address_are_searched_per_preferred_location(monkeypatch):
     opened = []
-    monkeypatch.setattr(pf, "safe_get", lambda d, url: opened.append(url) or True)
+    monkeypatch.setattr(pf, "safe_get", lambda d, url, **kwargs: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda d: None)
     monkeypatch.setattr(pf, "read_cards", lambda d, board: [_job(str(len(opened)))])
@@ -1061,7 +1129,7 @@ def test_boards_with_a_city_in_the_search_address_are_searched_per_preferred_loc
 
 def test_a_board_without_city_addresses_ignores_the_locations(monkeypatch):
     opened = []
-    monkeypatch.setattr(pf, "safe_get", lambda d, url: opened.append(url) or True)
+    monkeypatch.setattr(pf, "safe_get", lambda d, url, **kwargs: opened.append(url) or True)
     monkeypatch.setattr(pf, "PAGE_WAIT_S", 0)
     monkeypatch.setattr(pf, "_scroll", lambda d: None)
     monkeypatch.setattr(pf, "read_cards", lambda d, board: [])

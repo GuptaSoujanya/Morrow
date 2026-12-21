@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote_plus, urljoin, urlparse
 
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.common.exceptions import InvalidSessionIdException, TimeoutException, WebDriverException
 from urllib3.exceptions import HTTPError as TransportError
 
 from . import browser_agent, profile_agent
@@ -69,6 +69,10 @@ BLANK_PAGES_BEFORE_STOP = 8
 BROWSER_GONE = (WebDriverException, BrowserError, TransportError, ConnectionError, TimeoutError)
 
 
+class CandidateCollectionSessionLost(BrowserError):
+    pass
+
+
 def _page_stalled(result: ApplyResult) -> bool:
     """The board served nothing usable for this job: an empty page, or none at all."""
     detail = result.detail.casefold()
@@ -87,6 +91,10 @@ def attempt_board(board: Board, run: Callable[[], RunSummary],
     for attempt in (1, 2):
         try:
             return run()
+        except CandidateCollectionSessionLost:
+            logger.error("%s: candidate collection failed because the browser session was lost. "
+                         "Retry with a fresh browser session.", board.label)
+            return None
         except BROWSER_GONE as exc:
             if attempt == 1 and restart() is not None:
                 logger.warning("%s: the browser stopped answering (%s). It was reopened and %s is tried once more; "
@@ -236,6 +244,8 @@ def read_cards(driver: Any, board: Board) -> List[JobPosting]:
         if board.cards_script:
             seen = {item.get("href") for item in raw}
             raw += [item for item in (driver.execute_script(board.cards_script) or []) if item.get("href") not in seen]
+    except InvalidSessionIdException:
+        raise
     except WebDriverException as exc:
         logger.warning("%s: could not read the job cards: %s", board.label, str(exc).split("\n")[0])
         return []
@@ -259,7 +269,7 @@ def collect(driver: Any, board: Board, keywords: List[str], limit: int, pages: i
     def visit(urls: Iterable[str], source: str) -> None:
         number = 0
         for number, url in enumerate(urls, 1):
-            if not safe_get(driver, url):
+            if not safe_get(driver, url, raise_on_session_loss=True):
                 logger.info("%s: could not open %s", board.label, url)
                 return
             time.sleep(PAGE_WAIT_S)
@@ -301,6 +311,8 @@ def _take(driver: Any, board: Board, add: Callable[[JobPosting], bool], source: 
 def _click_next(driver: Any, board: Board) -> bool:
     try:
         return bool(driver.execute_script(board.next_script))
+    except InvalidSessionIdException:
+        raise
     except WebDriverException as exc:
         logger.warning("%s: could not turn the page: %s", board.label, str(exc).split("\n")[0])
         return False
@@ -312,6 +324,8 @@ def _scroll(driver: Any, rounds: int = 6) -> None:
     for _ in range(rounds):
         try:
             height = driver.execute_script("window.scrollBy(0, document.body.scrollHeight); return document.body.scrollHeight")
+        except InvalidSessionIdException:
+            raise
         except WebDriverException:
             return
         time.sleep(1.0)
@@ -884,6 +898,7 @@ def run_board(
     run_settings = replace(settings, target_applications=limit, dry_run=dry_run)
     summary = RunSummary()
     run_id = ledger.start_run()
+    collection_failed = False
     try:
         if limit is not None and limit <= 0:
             logger.info("%s: application budget %d; skipping applications and pending follow-ups", board.label, limit)
@@ -908,8 +923,13 @@ def run_board(
                 logger.exception('%s questionnaire pass stopped; continuing with new applications', board.label)
             if llm.browser_quota():
                 return summary
-        jobs = collect(driver, board, derive_keywords(profile, settings), settings.max_candidates,
-                       settings.pages_per_keyword, profile.preferred_locations)
+        try:
+            keywords = derive_keywords(profile, settings)
+            jobs = collect(driver, board, keywords, settings.max_candidates,
+                           settings.pages_per_keyword, profile.preferred_locations)
+        except InvalidSessionIdException as exc:
+            collection_failed = True
+            raise CandidateCollectionSessionLost() from exc
         summary.collected = len(jobs)
         for job in jobs:
             ledger.record_seen(job)
@@ -1009,6 +1029,8 @@ def run_board(
     finally:
         record = _summary_record(summary, run_settings)
         record["board"] = board.name
+        if collection_failed:
+            record["failed_stage"] = "candidate_collection"
         ledger.finish_run(run_id, record)
     return summary
 
