@@ -136,6 +136,60 @@ def test_the_report_says_where_the_collected_jobs_went(monkeypatch, tmp_path):
     )
 
 
+def test_native_snapshot_report_separates_filters_from_attempt_outcomes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(ledger_module, "_now", lambda: _utc(datetime(2026, 10, 10, 8, 30)))
+    ledger = Ledger(settings.db_path)
+    try:
+        ledger.progress_run(ledger.start_run(), {
+            "native_board_only": True, "phase": "applying", "collected": 24, "fresh": 7,
+            "too_old": 1, "not_ranked": 3, "held_back": 2, "capped": 4,
+            "already_applied": 1, "ranked": 13, "min_score": 55, "below_score": 4,
+            "eligible": 9, "attempted": 6, "applied": 1, "skipped_external": 2,
+            "external_manual": 1, "skipped_abstained": 1, "skipped_already_applied": 1,
+        })
+    finally:
+        ledger.close()
+
+    text = report.build_report(settings, DAY, NOON)
+    funnel = next(line for line in text.splitlines() if line.startswith("- 08:30: collected"))
+
+    assert "collected 24 (7 not seen before)" in funnel
+    assert "1 past the posting age limit" in funnel
+    assert "3 filtered out or not shortlisted for ranking" in funnel
+    assert "2 held back (needs input or submission is unconfirmed)" in funnel
+    assert "4 skipped at the per-company cap" in funnel
+    assert "9 eligible, 6 attempts, 1 applied" in funnel
+    assert "2 external redirects skipped" in funnel
+    assert "1 company-site outcome needing manual follow-up" in funnel
+    assert "1 skipped without submitting" in funnel
+    assert "1 already applied when checked" in funnel
+
+
+def test_native_dry_run_reports_eligibility_without_counting_it_as_previews_or_attempts() -> None:
+    text = report.funnel_text({
+        "native_board_only": True, "dry_run": True, "collected": 9, "ranked": 7,
+        "eligible": 5, "attempted": 0, "applied": 0, "target": 2,
+    })
+
+    assert "5 eligible; dry-run preview (no submissions)" in text
+    assert "5 previewed" not in text
+    assert "attempts" not in text
+
+
+def test_native_ranking_coverage_block_is_reported_even_without_attempts() -> None:
+    text = report.funnel_text({
+        "native_board_only": True, "collected": 12, "ranked": 8, "eligible": 0,
+        "attempted": 0, "applied": 0, "ranking_coverage_blocked": True,
+    })
+
+    assert "8 ranked" in text
+    assert "0 eligible, 0 attempts, 0 applied" in text
+    assert "applications blocked by insufficient model ranking coverage" in text
+
+
 def test_a_run_that_reached_its_target_says_so():
     short = report.funnel_text({"collected": 90, "eligible": 60, "attempted": 55, "applied": 47,
                                 "applied_external": 2, "target": 50, "min_score": 45})

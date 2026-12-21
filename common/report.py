@@ -58,28 +58,51 @@ def funnel_text(record: Dict[str, Any]) -> str:
     """Where one run's collected jobs went, as one line. Empty for older runs."""
     if "eligible" not in record:
         return ""
+    native = record.get("native_board_only", False)
     steps = [
-        ("too old", record.get("too_old", 0)),
-        ("not ranked (LLM_RANK_TOP_N)", record.get("not_ranked", 0)),
+        ("past the posting age limit" if native else "too old", record.get("too_old", 0)),
+        ("filtered out or not shortlisted for ranking" if native else "not ranked (LLM_RANK_TOP_N)",
+         record.get("not_ranked", 0)),
         ("scored under %g (MIN_SCORE)" % record.get("min_score", 0), record.get("below_score", 0)),
         ("applied before", record.get("already_applied", 0)),
-        ("held back for your answers", record.get("held_back", 0)),
+        ("held back (needs input or submission is unconfirmed)" if native else "held back for your answers",
+         record.get("held_back", 0)),
         ("from your current employer", record.get("own_company", 0)),
         ("without a preferred work location", record.get("outside_preferred_locations", 0)),
     ]
     dropped = ", ".join("%d %s" % (count, label) for label, count in steps if count)
     line = "collected %d" % record.get("collected", 0)
+    if native and "fresh" in record:
+        line += " (%d not seen before)" % record["fresh"]
     if dropped:
         line += "; dropped %s" % dropped
+    if native:
+        if record.get("capped"):
+            line += "; %d skipped at the per-company cap" % record["capped"]
+        if "ranked" in record:
+            line += "; %d ranked" % record["ranked"]
+    line += "; %d eligible" % record["eligible"]
     applied = record.get("applied", 0) + record.get("applied_external", 0)
-    line += "; %d eligible, %d tried, %d applied" % (
-        record.get("eligible", 0),
-        record.get("attempted", 0),
-        applied,
-    )
-    target = record.get("target")
-    if target is not None and applied >= target > 0:
-        line += " (stopped at the target of %d)" % target
+    if native and record.get("dry_run"):
+        # Daily Flow does not count preview visits in attempted.
+        line += "; dry-run preview (no submissions)"
+    else:
+        line += ", %d %s, %d applied" % (record.get("attempted", 0), "attempts" if native else "tried", applied)
+        target = record.get("target")
+        if target is not None and applied >= target > 0:
+            line += " (target of %d reached)" % target if native else " (stopped at the target of %d)" % target
+    if native:
+        outcomes = [
+            ("external redirects skipped", record.get("skipped_external", 0)),
+            ("company-site outcome needing manual follow-up", record.get("external_manual", 0)),
+            ("skipped without submitting (abstained)", record.get("skipped_abstained", 0)),
+            ("already applied when checked", record.get("skipped_already_applied", 0)),
+        ]
+        outcomes_text = ", ".join("%d %s" % (count, label) for label, count in outcomes if count)
+        if outcomes_text:
+            line += "; outcomes: %s" % outcomes_text
+        if record.get("ranking_coverage_blocked"):
+            line += "; applications blocked by insufficient model ranking coverage"
     return line
 
 
