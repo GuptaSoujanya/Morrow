@@ -52,7 +52,7 @@ Every feature, command and setting in detail. For the short version, see the [RE
 | | Progress that survives restarts: course chapters read, documents read, DSA days, plan days; streaks, XP, a year heatmap and badges | `user/memory/learning.json`, dashboard **Learning > Progress** |
 | | A saved research library: every briefing, paper list, news brief, company note and study file, searchable, with a reader that marks what you read | dashboard **Learning > Library** |
 | | The PrepForge interview course (5 tracks, 43 chapters) as a docsify site with search, served by the dashboard or on its own | `database/course/`, `python3 database/course/serve.py` |
-| **Profile** | One profile plan made from your resume and held to a recruiter's rubric; written to Naukri, LinkedIn, Hirist, Instahyre, Cutshort and Wellfound; every planned value verified on the reloaded page and repaired when it did not land | `naukri_bot.update_profile --review`, `<board>_bot.update_profile`, `common.profile_plan`, `common.profile_record` |
+| **Profile** | Daily Flow updates Naukri and whichever of Hirist, Instahyre, Cutshort and Wellfound you configure in `PLATFORMS`. It uses one profile plan based on your resume and a recruiter's rubric, checks each value after reloading and repairs missed changes. The [LinkedIn profile updater](#linkedin) is manual. | `naukri_bot.update_profile --review`, `<board>_bot.update_profile`, `common.profile_plan`, `common.profile_record` |
 | | Keep the Naukri profile "recently updated" three times a day; re-upload the resume when it changes | `naukri_bot.update_profile --if-due`, a schedule |
 | **Resume** | LaTeX resume compiled to PDF; tailored per application (skills reordered, bullets reordered, summary rewritten, nothing added); uploaded to the profile and restored after the run | `common.resume`, `TAILOR_RESUME=true` |
 | **Apply** | Naukri: resume-derived keyword searches plus the recommended feed, scored by an LLM against your resume and posting age, applied in that order until the 50/day quota is spent; Early Access interest for free | `python3 -m naukri_bot` |
@@ -127,7 +127,7 @@ pip install -r requirements.lock          # exact, hashed versions (or requireme
 python3 -m pipeline onboard               # 2. your resume (PDF, .tex or .txt) + the facts a resume cannot hold
                                           #    -> user/inputs/profile.yaml, persona.yaml, answers.txt, resume/base.tex, .env
 
-python3 -m naukri_bot --dry-run           # 3. rank the jobs it would apply to; clicks nothing, spends no quota
+python3 -m naukri_bot --dry-run           # 3. rank jobs without applying or using Naukri's application quota
 scripts/morrow install                    # 4. install the command in ~/.local/bin
 morrow start                              # 5. start the dashboard at http://127.0.0.1:8100
 ```
@@ -266,7 +266,7 @@ python3 -m pipeline [run|continue|status|learn|check|onboard] [options]
 | `--date YYYY-MM-DD` | the day to run, check or show |
 | `--done` | with `learn`: mark the day finished |
 
-Stage names: `learn`, `profile:naukri`, `profile:linkedin`, `profile:<board>`, `apply:naukri`,
+Stage names: `learn`, `profile:naukri`, `profile:<board>`, `apply:naukri`,
 `apply:<board>` (one per board in `PLATFORMS`), `apply:careers`, `diagnose`, `tracker`, `research:resume`, `brief:goal`, `brief:system-design`,
 `brief:papers`, `brief:tech-news`, `brief:companies`. Group names for `--only` / `--skip`: `profile`,
 `apply`, `research`, `brief`, `learn`.
@@ -279,7 +279,7 @@ python3 -m naukri_bot [options]
 
 | Flag | Effect |
 |---|---|
-| `--dry-run` | rank and report, never click Apply; zero quota |
+| `--dry-run` | rank and report, never click Apply; uses no Naukri application quota |
 | `--limit N` | cap total applications this run at N across native and company-site routes; the native quota still applies |
 | `--min-score S` | relevance floor 0-100 (default 55) |
 | `--max-days-old D` | ignore postings older than D days (default 7; unknown age is kept) |
@@ -405,9 +405,12 @@ python3 -m linkedin_bot (--dry-run | --propose | --post [PATH] | --if-due) [--he
 | `--post [PATH]` | publish the given draft, else today's saved draft, else a new one; refuses a draft whose article was already posted |
 | `--if-due` | once a day after `LINKEDIN_POST_TIME`: propose a draft, or post it when `LINKEDIN_AUTO_POST=true`; what launchd runs |
 
-Running with no mode prints the help and exits 1. `python3 -m linkedin_bot.update_profile [--dry-run]`
-brings the LinkedIn profile (headline, About, Experience, Skills) in step with the resume through the
-browser agent; `--dry-run` signs in, opens the profile and stops. It has no `--headless`.
+Running the posting command with no mode prints the help and exits 1.
+
+The LinkedIn profile updater is manual, not a Daily Flow stage. `python3 -m linkedin_bot.update_profile`
+and **Bot Crew → LinkedIn profile** (`#/linkedin-profile`) use the same browser agent to update your
+headline, About, Experience and Skills from your resume. Its `--dry-run` signs in, opens the profile
+and stops; it has no `--headless`. Posting, sign-in under **Connections**, and opt-in [outreach](#outreach-email-and-linkedin) are separate from profile updates.
 
 ### Schedules and sign-in helpers (macOS)
 
@@ -587,10 +590,9 @@ your Go subscription.
 
 ### Applying on Naukri
 
-`python3 -m naukri_bot` collects a large candidate pool from freshness-sorted keyword searches (keywords
-derived from **your** resume unless `KEYWORDS` is set) plus the recommended feed, scores every job
-against your resume and its posting age, drops anything already applied to in a previous run and
-anything below `MIN_SCORE` or older than `MAX_DAYS_OLD`, and applies to the best eligible jobs within
+`python3 -m naukri_bot` collects jobs from freshness-sorted keyword searches and recommendations. It
+filters out stale jobs, prior applications and active holds before scoring the remaining jobs against
+your resume and their posting age. It applies to the best eligible jobs at or above `MIN_SCORE`, within
 the run and provider limits. Always do one `--dry-run` after changing your profile or keywords.
 
 The rules it will not break:
@@ -617,13 +619,17 @@ goes through the answer engine below, and one it cannot answer ends that applica
 
 The same scoring runs for Naukri and for the four boards (`naukri_bot/ranking.py`, `common/llm.py`).
 
-1. **Collect.** Keyword searches sorted by freshness (`KEYWORDS`, or keywords derived from your
-   resume's titles and skills when empty), `PAGES_PER_KEYWORD` pages each, up to `MAX_CANDIDATES`
-   jobs, plus the recommended feed. `SEARCH_EXPERIENCE_YEARS` asks Naukri for jobs whose range covers
-   that many years (only on keyword landing pages). `MAX_EMPTY_SEARCHES` consecutive empty searches
-   abandon that search endpoint.
-2. **Drop stale jobs.** Anything older than `MAX_DAYS_OLD` is removed before the model sees it. A
-   posting whose age cannot be read is kept.
+1. **Collect.** On Naukri, `MAX_CANDIDATES` caps the combined pool of unique jobs from keyword
+   searches and recommendations. Searches are sorted by freshness, with up to `PAGES_PER_KEYWORD`
+   pages per keyword. Use `KEYWORDS` or leave it empty to derive keywords from your resume's titles
+   and skills. `SEARCH_EXPERIENCE_YEARS` filters Naukri keyword landing pages; `MAX_EMPTY_SEARCHES`
+   consecutive empty searches stop keyword collection.
+   Daily Flow rotates search order by local date and board, only on boards that support keyword
+   searches. The top-up collects afresh with a fresh rotation. Neither pass changes the keyword list
+   or the board's existing page, candidate and empty-search bounds.
+2. **Filter before scoring.** Anything older than `MAX_DAYS_OLD` is removed; a posting whose age
+   cannot be read is kept. Daily Flow also excludes prior confirmed applications and active holds
+   before scoring. A job merely seen in an earlier pass is not an application or a hold.
 3. **Lexical score**, 0 to 100, no network:
 
    | Component | Points |
@@ -645,14 +651,16 @@ The same scoring runs for Naukri and for the four boards (`naukri_bot/ranking.py
    LLM**; verdicts are **strong** at 75 and above, **possible** at `MIN_SCORE` and above, otherwise
    **weak**; ties go to the newer posting.
 5. **Coverage guard.** If fewer than `MIN_LLM_RANK_COVERAGE` (0.5) of the ranked jobs carry an LLM score
-   (the CLI was down, say), a live run sends nothing rather than apply on lexical scores alone. Set it
-   to 0 to allow a lexical-only run, or `LLM_BACKEND=none` to always rank that way.
-6. **Select.** Jobs not already applied to, scoring at least `MIN_SCORE`, no older than `MAX_DAYS_OLD`,
-   and below the `MAX_PER_COMPANY` cap (default 2 open applications per employer across all bots over
-   `OPEN_APPLICATION_DAYS` (30 days); employer names are normalised; `0` disables the cap).
-   The whole sorted queue is kept because company-site redirects
-   and unanswerable questions only show up with the page open. The run target counts confirmed native
-   and company-site applications together, including confirmed questionnaire submissions.
+   (the CLI was down, say), a live run sends nothing. In standalone runs, `MIN_LLM_RANK_COVERAGE=0`
+   permits lexical-only ranking and `LLM_BACKEND=none` selects it. Live Daily Flow native passes
+   send nothing if no jobs have a model score, even with coverage set to 0. Restore the model and
+   retry the blocked stage.
+6. **Select.** Keep eligible jobs scoring at least `MIN_SCORE` and below the `MAX_PER_COMPANY` cap
+   (default 2 open applications per employer across all bots over `OPEN_APPLICATION_DAYS` (30 days);
+   employer names are normalised; `0` disables the cap). Keep the sorted queue because redirects and
+   unanswerable questions may only show up with the page open. Standalone Naukri's run target counts
+   confirmed native and company-site applications together. Daily Flow's shared daily budget counts
+   only native confirmations, including confirmed native questionnaire submissions.
    Near misses (up to 20 jobs within 10 points of the bar)
    are logged with their reasons so you can see what a lower `MIN_SCORE` would have added.
 
@@ -809,7 +817,7 @@ gets `user/resume/out/tailored/<Company - Role>/` holding the PDF that was sent,
 | `user/inputs/profile.yaml` | Your facts: contact details, experience, CTC, notice period, education, links. | Fill the fields left `null`; the daily report and the Action inbox list them. |
 | `user/inputs/persona.yaml` | Name, pronouns, voice, topics, study areas. | Edit when your interests change. |
 | `user/inputs/answers.txt` | Your own answers to application questions, as `Q:` / `A:` blocks. | Write the answer after `A:` for every question the bot added. |
-| `user/inputs/company_sites.md` | Company-site applications that stopped short of submitting, with the link, the resume to send and what is missing. | Finish them by hand, or answer the missing questions and run `sites_bot.external --retry-pending`. |
+| `user/inputs/company_sites.md` | Pending company-site applications and native referrals, with links and application details where available. | Finish by hand, or answer missing questions and use `sites_bot.external --retry-pending` for eligible pending applications. Review referrals with unknown links (`Site: -`) separately; the retry command does not replay them. |
 | `user/inputs/accounts.md` | Career sites the bot signed in to or made an account on, and with which email. | Nothing; read it to know where you have accounts. |
 | `user/resume/base.tex` | Your resume. | Edit it; the bots compile, tailor and upload. |
 
@@ -857,6 +865,11 @@ Gender, race, disability, visa, sponsorship, citizenship, right to work, identit
 are never judged. A typed judgement is written into `answers.txt` with `# AI judged this on <date> while
 applying to <role> at <company>: <reason>. Change it if it is wrong.` above it, so your edit replaces it.
 
+**Daily Flow numeric skill experience.** Give an exact manual answer in `answers.txt` or record the
+skill's actual tenure under `skill_years` in `user/inputs/profile.yaml`. Daily Flow checks the exact
+manual answer first, then the explicit skill value. It never infers skill years from total experience;
+unsupported questions hold the application for review. Standalone answer opt-ins are unchanged.
+
 ### Company websites ("Apply on company site")
 
 With `EXTERNAL_APPLY=true` the bot follows the company-site button (never on a dry run) and works
@@ -903,6 +916,11 @@ the bot's profile). Work one page by hand with `--url ... --title ... --company 
 Confirmed company-site applications from a Naukri run count toward its `TARGET_APPLICATIONS` (or
 explicit `--limit`) but do not spend Naukri's native quota.
 
+Daily Flow's native passes do not follow employer redirects to apply. Naukri and the other boards
+record off-board leads as native referrals in `user/inputs/company_sites.md` when possible. `Site: -`
+means manual review. Only the separate, opted-in ranked careers stage can automatically try eligible
+referrals on supported sites. A referral is not a native confirmation.
+
 ### Browser agent: Claude Code takes over a stuck site
 
 In standalone runs, when a site beats the scripted filler (an odd dropdown, a Workday step with no visible resume upload, a
@@ -942,12 +960,14 @@ after restart: check the application page or Sent folder and resolve the saved a
 The four board bots share one loop (`sites_bot/platforms.py`) with the same facts, answers, ranking
 (`MIN_SCORE`, `MAX_DAYS_OLD`) and records as Naukri. Each reads the board's own job feed for your
 profile, then one search page per keyword, ranks the cards, opens each chosen job and clicks Apply. A
-one-click apply, or the board's own question form, counts as applied only when the job page shows
-**Applied** after a reload; such applications use no Naukri quota and carry the board's name in the
-daily report. A board that sends the job to the employer's site hands it to the company-site flow; a form
-the script cannot finish goes to the browser agent when `BROWSER_AGENT=true`, otherwise to
-`company_sites.md`. A job where Apply was clicked but the board never showed Applied is never clicked
-again automatically.
+one-click apply, or the board's own question form, normally counts as applied only when the job page
+shows **Applied** after a reload. Cutshort instead requires a submitted receipt in the correct
+conversation matching the board job ID, title and employer. A chat message, job card or questionnaire
+is not a receipt. If a submit's outcome is unknown, it is held for review rather than counted or
+retried automatically. Check the matching receipt before resolving the hold.
+These applications use no Naukri quota and carry the board's name in the daily report. In standalone
+runs, employer redirects follow the company-site opt-in above. An external form the script cannot
+finish goes to the browser agent when `BROWSER_AGENT=true`, otherwise to `company_sites.md`.
 
 Sign in to each board once in the bot's browser (the run stops with this hint when a board is signed
 out): `python3 scripts/google_login.py https://www.hirist.com/ https://www.instahyre.com/login/`, or the
@@ -1187,16 +1207,26 @@ lives in the tuples at the top of `linkedin_bot/publisher.py`, in the order they
 `python3 -m pipeline` starts `learn` (today's study day) alongside the site **lanes**.
 Each job board reads its inbox, updates its profile, then runs native applications. Lanes run concurrently by
 default (`--bots N` caps it; `--bots 1` is one after another), while the AI agents run next to them
-(`--agents N` at a time): `research:resume` and the five briefing agents. Each stage runs as its own
-`python3 -m <bot>` process with its own Chrome profile: Naukri and LinkedIn keep theirs, each board gets
+(`--agents N` at a time): `research:resume` and the five briefing agents. Each board stage runs as its own
+`python3 -m <bot>` process. Naukri keeps its Chrome profile; each board in `PLATFORMS` gets
 `<BROWSER_PROFILE_DIR>/../lanes/<board>`, copied from the Naukri profile the first time and again
 whenever Connections confirms a newer sign-in to that board there. Each line of a lane's output is
 prefixed with the site.
 
-The native target is **100 confirmed board applications per local day**, split across Naukri and
-the configured boards. Each board subtracts its confirmations already in the ledger. Account quotas,
-configured limits, platform restrictions, sign-in and the supply of matching jobs can leave a shortfall;
-the runner does not move unused slots to another board. Startup direct apply is separate (`python3 -m startup_bot`).
+The shared native budget is up to **100 confirmations per local day**, not a submission promise.
+Today's ledger confirmations count toward the board limits and the shared budget. If slots remain,
+Daily Flow can make one bounded top-up pass, only for selected boards whose initial apply stage
+succeeded and met its grant. Before each new grant it rechecks confirmations and the same account
+limits, including Naukri's rolling quota and configured board limits. A retry with `--only` shares
+only the selected boards' remaining allocation; it never borrows from or launches an unselected board.
+Platform restrictions, sign-in issues, a closed run window or too few matches can leave slots unused.
+Startup direct apply is separate (`python3 -m startup_bot`).
+
+**Flows** refreshes every five seconds. The selected local day's native total includes all known
+confirmations. Separately, each board shows its latest Daily Flow pass for each mode (live or
+practice), not a sum of passes. **First seen this pass** means no previous ledger entry, not a recent
+posting. **Jobs tried** can include skips, not just successful submissions. Snapshots contain no
+private text, and practice never contributes to confirmation totals.
 
 After every lane and research worker releases its browser, `apply:careers` runs on the host. With
 `EXTERNAL_APPLY=true` it targets **5–10 confirmed company-site applications**, counting today's prior
