@@ -7,7 +7,7 @@ import sys
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import pytest
@@ -394,12 +394,36 @@ def test_a_cutshort_page_title_gives_title_and_company():
     assert (job.title, job.company) == ("Data Scientist – Agentic AI", "VY SYSTEMS PRIVATE LIMITED")
 
 
+class _CutshortControl:
+    def __init__(self, text: str, on_click: Callable[[], None]) -> None:
+        self.text = text
+        self.click = on_click
+
+    def get_attribute(self, _name: str) -> None:
+        return None
+
+
+def _click_cutshort_public_apply(_driver: _Driver, control: _CutshortControl) -> None:
+    if control.text != "Apply to this job":
+        pytest.fail("signed-in Apply and Submit must use the direct click")
+    control.click()
+
+
 def test_cutshorts_second_apply_is_clicked_and_checked_on_its_own_job_view(board_page, tmp_path, monkeypatch):
     cutshort = pf.BOARDS["cutshort"]
     view = "https://cutshort.io/profile/all-jobs?jobid=6ac4"
     board_page["buttons"] = ["Apply to this job"]
-    monkeypatch.setattr(pf, "_controls", lambda driver, pattern: (
-        ["Apply now"] if pattern == cutshort.second_apply else list(board_page["buttons"]) if "apply" in pattern else []))
+    record_click = ext._click
+
+    def controls(driver: _Driver, pattern: str) -> list[_CutshortControl]:
+        if pattern == cutshort.second_apply:
+            return [_CutshortControl("Apply now", lambda: record_click(driver, "Apply now"))]
+        names = board_page["buttons"] if "apply" in pattern else []
+        return [_CutshortControl(name, lambda name=name: record_click(driver, name)) for name in names]
+
+    monkeypatch.setattr(pf, "_controls", controls)
+    monkeypatch.setattr(ext, "_control_text", lambda control: control.text)
+    monkeypatch.setattr(ext, "_click", _click_cutshort_public_apply)
     monkeypatch.setattr(ext, "_current_url", lambda driver: view)
     checked = []
     monkeypatch.setattr(pf, "_verified", lambda driver, board, job: checked.append(job.url) or True)
@@ -1289,19 +1313,22 @@ def test_cutshort_waits_for_its_job_thread_and_requires_a_matching_submission_re
                               ) if url == alias else url
         return True
 
-    def controls(driver, pattern):
-        if driver.current_url == job.url and pattern == board.apply:
-            return ["Apply to this job"]
-        if driver.current_url == view and pattern == board.second_apply:
-            return ["Apply now"]
-        return []
-
-    def click(driver, control):
+    def click(driver: Page, control: str) -> None:
         clicked.append(control)
         if control == "Apply to this job":
             driver.current_url = view
         elif evidence == "direct-thread":
             driver.current_url = thread
+
+    def control(driver: Page, name: str) -> _CutshortControl:
+        return _CutshortControl(name, lambda: click(driver, name))
+
+    def controls(driver: Page, pattern: str) -> list[_CutshortControl]:
+        if driver.current_url == job.url and pattern == board.apply:
+            return [control(driver, "Apply to this job")]
+        if driver.current_url == view and pattern == board.second_apply:
+            return [control(driver, "Apply now")]
+        return []
 
     monkeypatch.setattr(pf, "time", clock)
     monkeypatch.setattr(q, "time", clock)
@@ -1317,10 +1344,10 @@ def test_cutshort_waits_for_its_job_thread_and_requires_a_matching_submission_re
         monkeypatch.setattr(ext, "challenge_shown", lambda d: False)
         monkeypatch.setattr(ext, "find_next", lambda d: None)
         monkeypatch.setattr(ext, "disabled_step", lambda d: "")
-        monkeypatch.setattr(ext, "find_submit", lambda d: "Submit")
+        monkeypatch.setattr(ext, "find_submit", lambda d: control(d, "Submit"))
     monkeypatch.setattr(ext, "_page_text", lambda d: "Virtana Software Engineer- UI I am interested in this role")
-    monkeypatch.setattr(ext, "_control_text", lambda control: control)
-    monkeypatch.setattr(ext, "_click", click)
+    monkeypatch.setattr(ext, "_control_text", lambda control: control.text)
+    monkeypatch.setattr(ext, "_click", _click_cutshort_public_apply)
     monkeypatch.setattr(browser_agent, "take_over", lambda *a: pytest.fail("must not retry an ambiguous submit"))
 
     result = pf.apply_to(Page(), board, job, Profile(), None, _settings(tmp_path), None, evidence == "dry-run")

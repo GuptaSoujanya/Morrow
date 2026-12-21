@@ -15,10 +15,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.remote.webdriver import WebDriver
 
 from common.answers import facts_fingerprint
 from common.browser import safe_get
+from common.models import JobPosting
 from common.shared_files import atomic_write_text, locked_file
+from cutshort_bot.receipts import (
+    PROOF_IN_PANEL, confirms_submission, cutshort_url, matches_job, public_job_id, signed_in_job_id,
+)
 from sites_bot import browser_agent, external as ext
 
 logger = logging.getLogger(__name__)
@@ -42,29 +47,24 @@ return links.map(a => a.href);
 
 
 def thread_id(url):
-    parsed = urlparse(url or "")
-    if (parsed.scheme != 'https' or parsed.username or parsed.password
-            or parsed.hostname not in ("cutshort.io", "www.cutshort.io")
-            or parsed.path.rstrip("/") not in _CONVERSATION_PATHS):
+    parsed = cutshort_url(url or "")
+    if parsed.params or parsed.path.rstrip("/") not in _CONVERSATION_PATHS:
         return ""
-    values = parse_qs(parsed.query).get("thread", [])
+    values = parse_qs(parsed.query, keep_blank_values=True).get("thread", [])
     value = values[0] if len(values) == 1 else ""
     return value.lower() if re.fullmatch(r"[a-fA-F0-9]{24}", value) else ""
 
 
 def application_conversation(driver):
-    parsed = urlparse(ext._current_url(driver) or "")
-    if (parsed.hostname not in ("cutshort.io", "www.cutshort.io")
-            or parsed.path.rstrip("/") != "/profile/all-jobs"
-            or len(parse_qs(parsed.query).get("jobid", [])) != 1):
+    if not signed_in_job_id(ext._current_url(driver)):
         return ""
     try:
         links = driver.execute_script(_CONVERSATION_SCRIPT) or []
     except (AttributeError, WebDriverException):
         return ""
     # More than one result means the page is not scoped tightly enough.
-    valid = [url for url in links if thread_id(url)
-             and parse_qs(urlparse(url).query).get("stage") == ["awaiting"]]
+    valid = [url for url in links if isinstance(url, str) and thread_id(url)
+             and parse_qs(urlparse(url).query, keep_blank_values=True).get("stage") == ["awaiting"]]
     return valid[0] if len(links) == len(valid) == 1 else ""
 
 
@@ -199,6 +199,8 @@ const titles = titleEls.map(el => own(el).replace(/^For job\s+/, ''));
 return {companies: [...new Set(companies)], titles: [...new Set(titles)], jobs: [...new Set(jobLinks.map(a => a.href))]};
 """
 
+_APPLICATION_PROOF_SCRIPT = _PANEL_SCRIPT + PROOF_IN_PANEL
+
 
 def _selected_thread_matches(driver, row):
     """A failed/stale row click must never hand the previous conversation to the agent."""
@@ -275,6 +277,48 @@ def _rows_once_rendered(driver, seen):
 
 def _thread_once_open(driver):
     return _settle(lambda: thread_id(ext._current_url(driver)), _OPEN_POLLS)
+
+
+def verify_application(driver: WebDriver, job: JobPosting) -> bool:
+    """Read a board receipt in the exact job's thread without sending anything."""
+    try:
+        url = ext._current_url(driver)
+        if not cutshort_url(url).netloc:
+            return False
+        conversation = url if thread_id(url) else ""
+        if not conversation:
+            view_id = signed_in_job_id(job.url)
+            if not view_id and (not job.job_id or public_job_id(job.url) != job.job_id):
+                return False
+            if not safe_get(driver, job.url):
+                return False
+            for poll in range(_RENDER_POLLS + 1):
+                if poll:
+                    time.sleep(_POLL_S)
+                current = ext._current_url(driver)
+                current_view = signed_in_job_id(current)
+                if not current_view or (view_id and current_view != view_id):
+                    return False
+                view_id = current_view
+                conversation = application_conversation(driver)
+                if conversation:
+                    break
+        identity = thread_id(conversation)
+        if not identity or not safe_get(driver, conversation):
+            return False
+        for poll in range(_OPEN_POLLS + 1):
+            if poll:
+                time.sleep(_POLL_S)
+            if thread_id(ext._current_url(driver)) != identity:
+                return False
+            context = driver.execute_script(_CONTEXT_SCRIPT)
+            if isinstance(context, dict) and matches_job(context, job):
+                lines = driver.execute_script(_APPLICATION_PROOF_SCRIPT)
+                if lines:
+                    return thread_id(ext._current_url(driver)) == identity and confirms_submission(lines)
+    except (AttributeError, ValueError, WebDriverException):
+        return False
+    return False
 
 
 def finish_pending(driver, profile, settings, limit=10):

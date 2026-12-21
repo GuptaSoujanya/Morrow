@@ -487,7 +487,7 @@ def application_landed(driver: Any, board: Board) -> bool:
 
 def answer_form(
     driver: Any, board: Board, job: JobPosting, profile: Profile, engine: Any, settings: Settings,
-    resume_pdf: Optional[Path],
+    resume_pdf: Optional[Path], *, before_cutshort_submit: Optional[Callable[[], None]] = None,
 ) -> Tuple[bool, List[str], List[str]]:
     """Fill the board's own application form page by page; (submitted, filled, missing).
 
@@ -535,9 +535,12 @@ def answer_form(
         if application_landed(driver, board):
             return True, filled, []
         return False, filled, ["no Submit button on the form"]
-    ext._click(driver, submit)
     if board.name == "cutshort":
+        if before_cutshort_submit is not None:
+            before_cutshort_submit()
+        submit.click()
         return True, filled, []
+    ext._click(driver, submit)
     refused = _submit_refused(driver, board)
     if refused:
         return False, filled, [refused]
@@ -575,6 +578,15 @@ def _wait_for_controls(driver: Any, pattern: str, timeout_s: float) -> List[Any]
         time.sleep(POLL_S)
 
 
+def _cutshort_verifier() -> Optional[Callable[[Any, JobPosting], bool]]:
+    try:
+        from cutshort_bot import questionnaires
+    except ImportError:
+        return None
+    verify = getattr(questionnaires, "verify_application", None)
+    return verify if callable(verify) else None
+
+
 def _verified(driver: Any, board: Board, job: JobPosting) -> bool:
     """Reload the job page in the board's tab and look for its Applied marker.
 
@@ -583,8 +595,8 @@ def _verified(driver: Any, board: Board, job: JobPosting) -> bool:
     page is given VERIFY_WAIT_S to catch up, then reloaded once more.
     """
     if board.name == "cutshort":
-        from cutshort_bot.questionnaires import verify_application
-        return verify_application(driver, job)
+        verify = _cutshort_verifier()
+        return verify is not None and verify(driver, job)
     for _ in range(2):
         if not safe_get(driver, job.url):
             return False
@@ -630,6 +642,7 @@ def apply_to(
     dry_run: bool,
 ) -> ApplyResult:
     """Apply to one job on the board; APPLIED_PLATFORM only when the board shows it applied after a reload."""
+    from cutshort_bot.receipts import cutshort_url
     from .page_brain import dead_reason
     from .application_brain import blocked
     own = guardrails.guard_job(profile, job)
@@ -640,6 +653,17 @@ def apply_to(
         return _result(job, ApplyStatus.ALREADY_APPLIED if prior == 'confirmed' else ApplyStatus.EXTERNAL_MANUAL,
                        'Application agent: %s. Review the saved attempt before retrying.' % prior)
 
+    cutshort = board.name == "cutshort"
+    if cutshort and not dry_run and _cutshort_verifier() is None:
+        return _result(job, ApplyStatus.ERROR, "Cutshort application confirmation is unavailable; nothing clicked")
+    cutshort_submit = False
+
+    def mark_cutshort_submit() -> None:
+        nonlocal cutshort_submit
+        cutshort_submit = True
+
+    lost_confirmation = "Submit was clicked but the Cutshort page was lost before confirmation"
+    left_board = "Submit was clicked but the page left the board before confirmation"
     home_handle = driver.current_window_handle
     keep = list(driver.window_handles)
     set_context = getattr(engine, "set_job_context", None)
@@ -700,11 +724,25 @@ def apply_to(
                 ):
                     return ext.native_referral(settings, job, profile, url=checked.url, controls=second[:1], dry_run=dry_run)
                 before = _field_labels(driver)
-                ext._click(driver, second[0])
+                if cutshort:
+                    mark_cutshort_submit()
+                    second[0].click()
+                else:
+                    ext._click(driver, second[0])
         wait_options = {"native_only": True} if settings.native_board_only else {}
         landed = _wait_after_click(driver, board, handles, AFTER_CLICK_WAIT_S, before, **wait_options)
-        if settings.native_board_only and (landed == "site" or not _on_board(board, ext._current_url(driver))):
-            return _result(job, ApplyStatus.EXTERNAL_SKIPPED, "Apply left the job board")
+        if cutshort_submit:
+            url = ext._current_url(driver)
+            if not url:
+                return _result(job, ApplyStatus.ERROR, lost_confirmation)
+            if landed == "site" or not cutshort_url(url).netloc:
+                return _result(job, ApplyStatus.ERROR, left_board)
+        elif settings.native_board_only:
+            url = ext._current_url(driver)
+            if landed == "site" or not _on_board(board, url):
+                if label.casefold() == "send application":
+                    return _result(job, ApplyStatus.ERROR, left_board)
+                return ext.native_referral(settings, job, profile, url=url, dry_run=dry_run)
         if landed == "site":
             return _company_site(driver, board, job, profile, engine, settings, resume_pdf)
         confirmation = ("a submission receipt in the matching conversation" if board.name == "cutshort"
@@ -715,7 +753,13 @@ def apply_to(
             return _result(job, ApplyStatus.ERROR, f"Submit was clicked (Apply) but {board.label} did not show {confirmation}")
         filled, missing = [], ["the Apply click opened nothing the bot recognised"]  # type: List[str], List[str]
         if landed == "form":
-            sent, filled, missing = answer_form(driver, board, job, profile, engine, settings, resume_pdf)
+            submit_options = {"before_cutshort_submit": mark_cutshort_submit} if cutshort else {}
+            sent, filled, missing = answer_form(driver, board, job, profile, engine, settings, resume_pdf,
+                                                **submit_options)
+            if cutshort_submit:
+                url = ext._current_url(driver)
+                if not cutshort_url(url).netloc:
+                    return _result(job, ApplyStatus.ERROR, left_board if url else lost_confirmation, len(filled))
             if sent:
                 human_pause(2.0, 4.0)
                 if _verified(driver, board, checked):
@@ -727,7 +771,7 @@ def apply_to(
             status=ApplyStatus.EXTERNAL_MANUAL, url=ext._current_url(driver), ats=board.name,
             detail="needs you for: %s" % "; ".join(missing), filled=filled, missing=missing,
             resume=str(resume_pdf or ""))
-        if settings.native_board_only:
+        if settings.native_board_only or (cutshort and landed == "form"):
             return _result(job, ApplyStatus.EXTERNAL_MANUAL, stuck.detail, len(filled), len(missing))
         taken = browser_agent.take_over(driver, job, profile, settings, resume_pdf, False, stuck)
         if taken is not stuck and taken.status == ApplyStatus.APPLIED_EXTERNAL:
@@ -741,10 +785,18 @@ def apply_to(
             return _result(job, ApplyStatus.ERROR, taken.detail)
         ext.record_company_site(settings, job, taken)
         return _result(job, ApplyStatus.EXTERNAL_MANUAL, taken.detail, len(taken.filled), len(taken.missing))
-    except WebDriverException as exc:
+    except BROWSER_GONE as exc:
+        if cutshort_submit:
+            return _result(job, ApplyStatus.ERROR, lost_confirmation)
+        if not isinstance(exc, WebDriverException):
+            raise
         return _result(job, ApplyStatus.ERROR, "%s: %s" % (type(exc).__name__, str(exc).split("\n")[0]))
     finally:
-        ext.return_to(driver, home_handle, keep)
+        try:
+            ext.return_to(driver, home_handle, keep)
+        except BROWSER_GONE:
+            if not cutshort_submit:
+                raise
 
 
 def _company_site(
@@ -1195,10 +1247,8 @@ def main(
     if not boards:
         logger.error("No board chosen: pass --site (%s) or set PLATFORMS in .env.", ", ".join(sorted(BOARDS)))
         return EXIT_CONFIG
-    if native_budget is not None and not dry_run and any(board.name == "cutshort" for board in boards):
-        from cutshort_bot import questionnaires
-
-        if not callable(getattr(questionnaires, "verify_application", None)):
+    if not dry_run and not args.profile_only and any(board.name == "cutshort" for board in boards):
+        if _cutshort_verifier() is None:
             logger.error("Cutshort: application confirmation is unavailable; no applications attempted.")
             return EXIT_FAILED
     keep_log(settings, only.name if only else "boards")
