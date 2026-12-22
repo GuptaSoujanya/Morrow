@@ -130,7 +130,7 @@ def _header(raw: Any) -> str:
         return ""
     try:
         return " ".join(str(make_header(decode_header(str(raw)))).split())
-    except (ValueError, UnicodeDecodeError):
+    except (LookupError, ValueError, UnicodeDecodeError):
         return " ".join(str(raw).split())
 
 
@@ -148,7 +148,10 @@ def _body(message: Any) -> str:
             continue
         if not payload:
             continue
-        text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        try:
+            text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        except LookupError:  # a charset Python has no codec for, such as "cp-850"
+            text = payload.decode("utf-8", errors="replace")
         if kind == "text/plain":
             plain = plain or text
         else:

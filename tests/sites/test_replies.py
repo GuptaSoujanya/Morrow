@@ -201,6 +201,22 @@ def test_gmail_is_read_read_only_and_the_answer_goes_to_drafts(tmp_path, monkeyp
     assert b"In-Reply-To: <m9@acme>" in message
 
 
+@pytest.mark.parametrize("odd", [
+    b'Subject: You won\nContent-Type: text/plain; charset="cp-850"\n\nClaim it now',
+    b"Subject: =?x-unknown?Q?You_won?=\n\nClaim it now",
+])
+def test_a_mail_in_a_charset_python_does_not_know_does_not_stop_the_rest(tmp_path, monkeypatch, odd):
+    head = b"From: spam@else.test\nMessage-ID: <odd@else>\n"
+    # The newest mail is read first, so the odd one is met before the employer's.
+    server = _Imap([_raw("Priya <priya@acme.co.in>", "Your application", "Notice period?", "<m9@acme>"), head + odd])
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", lambda *a, **k: server)
+    settings = _settings(tmp_path, gmail_app_password="pw", google_email="jane@example.org")
+    mails = {mail.message_id: mail for mail in rp.read_mail(settings, "jane@example.org", 21)}
+    assert set(mails) == {"<m9@acme>", "<odd@else>"}
+    assert "You" in mails["<odd@else>"].subject
+    assert mails["<odd@else>"].body.strip() == "Claim it now"
+
+
 def test_the_report_lists_todays_replies(tmp_path):
     settings = _settings(tmp_path)
     rp.process(settings, Profile(full_name="J"), _Client(QUESTION, DRAFT), [_mail()],
