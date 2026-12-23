@@ -9,6 +9,7 @@ read or deleted: the mailbox is only ever read.
 """
 
 import email
+import html
 import imaplib
 import logging
 import re
@@ -72,6 +73,9 @@ _TOKEN = re.compile(r"(?<![\w+-])(?<!\w\.)([A-Za-z0-9]{4,8})(?![\w+-])(?!\.\w)")
 _DIGITS = re.compile(r"\d")
 _LINK_WORDS = re.compile(r"verif|confirm|activat|validat|complete your|finish|get started|reset", re.I)
 _NOT_A_LINK = re.compile(r"unsubscribe|privacy|terms|help|support|preferences|profile/settings|\.png|\.jpe?g", re.I)
+# What an HTML mail carries but never shows: its styles, scripts, title and comments.
+_HIDDEN_HTML = re.compile(r"<!--.*?-->|<(style|script|title)\b.*?</\1\s*>", re.I | re.S)
+_ANCHOR = re.compile(r"<a\b[^>]*?\bhref\s*=\s*[\"']?(https?://[^\s\"'>]+)[^>]*>(.*?)</a\s*>", re.I | re.S)
 _CUE_BEFORE_CHARS = 40
 _CUE_AFTER_CHARS = 30
 
@@ -134,9 +138,34 @@ def _header(raw: Any) -> str:
         return " ".join(str(raw).split())
 
 
-def _body(message: Any) -> str:
-    """A message's readable text, preferring the plain part over the HTML one."""
-    plain, html = "", ""
+def _html_text(markup: str) -> str:
+    """The text an HTML mail shows, so a style's "600px" or a "&#8199;" is never read as a code."""
+    text = re.sub(r"<[^>]+>", " ", _HIDDEN_HTML.sub(" ", markup))
+    return html.unescape(text).replace("\u00a0", " ")
+
+
+def _html_link(markup: str, domain: str = "") -> str:
+    """The confirming link behind an HTML mail's button, whose address the text does not show.
+
+    Each link is judged by its own words and the text since the link before it, so the
+    logo above "Verify my email" is not taken for the button.
+    """
+    markup = _HIDDEN_HTML.sub(" ", markup)
+    host = (domain or "").casefold().lstrip("w.")
+    best, start = "", 0
+    for match in _ANCHOR.finditer(markup):
+        words = " ".join(_html_text(markup[start: match.start()] + " " + match.group(2)).split())
+        start = match.end()
+        url = extract_link("%s %s" % (words, html.unescape(match.group(1))))
+        if url and host and host in url.casefold():
+            return url
+        best = best or url
+    return best
+
+
+def _parts(message: Any) -> Tuple[str, str]:
+    """A message's first plain part and first HTML part, each "" when it has none."""
+    plain, markup = "", ""
     parts = message.walk() if message.is_multipart() else [message]
     for part in parts:
         kind = (part.get_content_type() or "").lower()
@@ -152,10 +181,14 @@ def _body(message: Any) -> str:
         if kind == "text/plain":
             plain = plain or text
         else:
-            html = html or text
-    if plain:
-        return plain
-    return re.sub(r"<[^>]+>", " ", html)
+            markup = markup or text
+    return plain, markup
+
+
+def _body(message: Any) -> str:
+    """A message's readable text, preferring the plain part over the HTML one."""
+    plain, markup = _parts(message)
+    return plain or _html_text(markup)
 
 
 def _age_s(message: Any, now: datetime) -> Optional[float]:
@@ -244,7 +277,8 @@ def _read_imap(
                 fallback = fallback or "a verification mail that does not mention %s" % (domain or company)
                 continue
             found = Verification(code=extract_code(subject + "\n" + body),
-                                 link=extract_link(body, domain), subject=subject, sender=sender)
+                                 link=extract_link(body, domain) or _html_link(_parts(message)[1], domain),
+                                 subject=subject, sender=sender)
             if found.code or found.link:
                 logger.info("read the code Gmail got %.0fs ago from %s", age or 0.0, sender or "a sender")
                 return found, ""

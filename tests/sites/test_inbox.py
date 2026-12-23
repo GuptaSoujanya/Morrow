@@ -27,12 +27,12 @@ def _settings(**extra):
     return Settings(**values)
 
 
-def _raw(subject, body, sender="no-reply@jobs.acme.test", ago_s=30):
+def _raw(subject, body, sender="no-reply@jobs.acme.test", ago_s=30, subtype="plain"):
     message = EmailMessage()
     message["Subject"] = subject
     message["From"] = sender
     message["Date"] = format_datetime(datetime.now(timezone.utc) - timedelta(seconds=ago_s))
-    message.set_content(body)
+    message.set_content(body, subtype=subtype)
     return message.as_bytes()
 
 
@@ -155,6 +155,49 @@ def test_a_verification_link_is_read_when_there_is_no_code(imap):
 
     assert found.link == "https://jobs.acme.test/verify?token=abc123"
     assert found.code == ""
+
+
+HTML_LINK_MAIL = """<html><head><title>Verify</title><style>.btn { color: #333333 }</style></head><body>
+<a href="https://jobs.acme.test/"><img src="https://jobs.acme.test/logo.png"></a>
+<p>Hi Jane,&nbsp;welcome to R&amp;D hiring.</p>
+%s
+<p><a href="https://jobs.acme.test/unsubscribe">Unsubscribe</a></p></body></html>"""
+
+
+@pytest.mark.parametrize("button", [
+    '<a class="btn" href="https://jobs.acme.test/c?u=7&amp;t=abc">Verify my email</a>',
+    "<p>To confirm your address:</p><A HREF='https://jobs.acme.test/c?u=7&amp;t=abc'><b>Click here</b></A>",
+    '<p>Confirm: <a href="https://mailer.test/c/1">by mail</a></p>'
+    '<p>or confirm <a href="https://jobs.acme.test/c?u=7&amp;t=abc">on our site</a></p>',
+])
+def test_the_link_behind_an_html_mails_button_is_read(imap, button):
+    imap([_raw("Verify your email", HTML_LINK_MAIL % button, subtype="html")])
+
+    found = ib.verification(_settings(), domain="jobs.acme.test", wait_s=0)
+
+    assert found.link == "https://jobs.acme.test/c?u=7&t=abc"
+    assert found.code == ""
+
+
+def test_an_html_mail_with_only_housekeeping_links_offers_none(imap):
+    imap([_raw("Verify your email", HTML_LINK_MAIL % "<p>Open the app.</p>", subtype="html")])
+
+    found = ib.verification(_settings(), domain="jobs.acme.test", wait_s=0)
+
+    assert found.link == ""
+    assert "no code or link" in found.why
+
+
+@pytest.mark.parametrize("hidden", [
+    "<title>Verification code</title><style>table { width: 600px }</style>",
+    "<!--[if mso]><p>Verification code: a1b2</p><![endif]-->",
+    "<p>Your code&#8199;&#8199;</p>",
+])
+def test_what_an_html_mail_does_not_show_is_not_its_code(imap, hidden):
+    body = "%s<p>Enter this code on jobs.acme.test today:</p><h1>483920</h1>" % hidden
+    imap([_raw("Verify your email", body, subtype="html")])
+
+    assert ib.verification(_settings(), domain="jobs.acme.test", wait_s=0).code == "483920"
 
 
 def test_a_code_from_an_earlier_attempt_is_refused_as_too_old(imap):
