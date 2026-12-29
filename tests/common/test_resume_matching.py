@@ -338,3 +338,12 @@ def test_a_percentage_survives_latex_escaping(tmp_path):
         assert rs.ungrounded_terms(claim, base) == []
     assert rs.ungrounded_terms(r"Savings of 3\%.", base) == []
     assert rs.ungrounded_terms("I supported 3 providers.", base) == ["3"]
+
+
+@pytest.mark.parametrize("unit", ["\n%", "\u00a0percent", "\u202f%"])
+def test_wrapped_percentage_in_plain_text_keeps_its_unit(tmp_path, unit):
+    path = tmp_path / "resume.txt"
+    path.write_text(f"Reduced costs by 3{unit}.", encoding="utf-8")
+    source = rs.load_source(str(path))
+    assert rs.ungrounded_terms("Reduced costs by 3%.", source) == []
+    assert rs.ungrounded_terms("I supported 3 providers.", source) == ["3"]

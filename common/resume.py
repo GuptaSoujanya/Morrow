@@ -272,7 +272,7 @@ def render(tex: str, sections: ResumeSections) -> str:
 
 def _normalise_percentages(text: str) -> str:
     # Keep the unit when comparing plain text, PDF and LaTeX evidence.
-    return re.sub(r"(?<=\d)[ \t]*(?:\\?%|percent\b)", "%", text, flags=re.I)
+    return re.sub(r"(?<=\d)\s*(?:\\?%|percent\b)", "%", text, flags=re.I)
 
 
 def _terms(text: str) -> set:
