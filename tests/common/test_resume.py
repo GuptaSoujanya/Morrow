@@ -559,6 +559,7 @@ def _scored(jid):
         url="https://www.naukri.com/job-listings-%s" % jid,
         title="Role %s" % jid,
         company="Co %s" % jid,
+        location="Pune",
         posted_days_ago=0,
     )
     return ScoredJob(job=job, score=80.0, llm_score=80.0)
@@ -624,7 +625,7 @@ def apply_loop(monkeypatch, tmp_path):
 
     def _run(settings):
         settings.db_path = str(tmp_path / "test.db")
-        return cli.run(settings, Profile(full_name="T"))
+        return cli.run(settings, Profile(full_name="T", preferred_locations=["Pune"]))
 
     _run.driver = driver
     return _run, events
