@@ -88,7 +88,7 @@ _HEADER_NAME = re.compile(
     r"(?P<name>[A-Z][A-Z'.-]*(?:\s+[A-Z][A-Z'.-]*)+)\s*\}"
 )
 
-_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9+#.'/-]*")
+_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9+#.'/-]*%?")
 _ALLOWED_COMMANDS = {"&", "%", "#", "_", ";", ",", "cdot", "textbf", "emph", "textit"}
 _PRONOUNS = {"i", "i'm", "i've", "i'd", "i'll"}
 # Words that mark text as machine-written or salesy; the resume is the user's
@@ -270,8 +270,13 @@ def render(tex: str, sections: ResumeSections) -> str:
     )
 
 
+def _normalise_percentages(text: str) -> str:
+    # Keep the unit when comparing plain text, PDF and LaTeX evidence.
+    return re.sub(r"(?<=\d)[ \t]*(?:\\?%|percent\b)", "%", text, flags=re.I)
+
+
 def _terms(text: str) -> set:
-    return {term.lower().strip(".'") for term in _TERM.findall(text)}
+    return {term.lower().strip(".'") for term in _TERM.findall(_normalise_percentages(text))}
 
 
 def load_source(path: str) -> ResumeSource:
@@ -345,6 +350,7 @@ def _claim_like(term: str, sentence_start: bool) -> bool:
 def ungrounded_terms(text: str, base: Union[BaseResume, ResumeSource], known: frozenset = frozenset()) -> List[str]:
     """Technologies, names and numbers in `text` that neither the resume nor `known` mention."""
     missing = []  # type: List[str]
+    text = _normalise_percentages(text)
     for match in _TERM.finditer(text):
         term = match.group(0)
         if not _claim_like(term, _at_sentence_start(text, match.start())):

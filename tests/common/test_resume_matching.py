@@ -320,3 +320,21 @@ def test_the_record_without_a_reading_says_so(base, monkeypatch, tmp_path):
     settings = Settings(email="e", password="p", resume_path=str(base.path), resume_out_dir=str(tmp_path / "out"))
     pdf, _ = rs.build_tailored_pdf(settings, _Client(profile=None, edit={}), _job())
     assert json.loads((pdf.parent / "tailoring.json").read_text())["analysis"] is None
+
+
+def test_a_provider_count_does_not_ground_a_percentage(base):
+    proposal = base.sections.summary.replace("I like plain code", "I cut costs by 3% and like plain code")
+    client = _Client(profile=PROFILE, edit={"summary": proposal})
+    sections, notes = rs.tailor(client, base, _job())
+    assert sections.summary == base.sections.summary
+    assert any("3%" in note and "rejected" in note for note in notes)
+
+
+def test_a_percentage_survives_latex_escaping(tmp_path):
+    path = tmp_path / "base.tex"
+    path.write_text(TEX.replace("3 providers", r"3\% savings"), encoding="utf-8")
+    base = rs.load_base(str(path))
+    for claim in ("Savings of 3%.", "Savings of 3 %.", "Savings of 3 percent."):
+        assert rs.ungrounded_terms(claim, base) == []
+    assert rs.ungrounded_terms(r"Savings of 3\%.", base) == []
+    assert rs.ungrounded_terms("I supported 3 providers.", base) == ["3"]
